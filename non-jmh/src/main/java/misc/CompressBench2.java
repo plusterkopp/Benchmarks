@@ -22,8 +22,9 @@ import java.util.zip.CRC32;
  * <ol>
  * <li>baseline: alle Presets mit max. Threads, dazu Thread-Sweeps auf zwei Leveln</li>
  * <li>sweep: um einen Anker je Familie jeden Parameter einzeln über alle Werte variieren (Sensitivität)</li>
- * <li>search: Pareto-Front (Zeit vs. Größe) je Familie bestimmen, alle Nachbarn der Frontpunkte messen,
- *     bis sich die Front nicht mehr ändert oder das Budget aufgebraucht ist</li>
+ * <li>search: Pareto-Front (Zeit vs. Größe) je Familie bestimmen, Nachbarn der Frontpunkte messen (best first,
+ *     erfolgversprechende Schritte zuerst), bis keine Kandidaten mehr übrig sind oder das Budget aufgebraucht ist.
+ *     --no-prune misst auch Nachbarn geschlagener Frontpunkte und Schrittarten, die bisher fast nie getroffen haben.</li>
  * </ol>
  * Aufruf: {@code CompressBench2 [--methods=LZMA2,PPMD,BZIP2,XZ,ZSTD] [--phases=baseline,sweep,search]
  * [--budget=Minuten] [--repeat=N] [--tmp=DIR] [--objective=wall|cpu] [--threads=1,4,16] [--no-test] [--no-prune]
@@ -57,6 +58,12 @@ public class CompressBench2 {
 	private static final double SIZE_TOL = 0.001;
 	/** Zeitunterschied, ab dem ein Parameter im Sweep als wirksam gilt (Messrauschen) */
 	private static final double TIME_TOL = 0.03;
+	/** Suche: Abstand, ab dem ein Frontpunkt als deutlich geschlagen gilt, seine offenen Nachbarn entfallen */
+	private static final double PARENT_TIME_MARGIN = 0.05, PARENT_SIZE_MARGIN = 0.002;
+	/** Suche: Schrittarten mit weniger Treffern (neuer Frontpunkt) nach so vielen Versuchen werden ausgelassen */
+	private static final int PRUNE_MIN_TRIES = 20;
+	private static final double PRUNE_HIT_RATE = 0.04;
+	private static final String LEVEL = "level", THREADS = "threads";
 	/** gestört: andere Prozesse brauchten mehr als diesen Anteil der Maschine (%) ... */
 	private static final double DISTURBED_OTHER_PCT = 10;
 	/** ... oder es wurde mehr als so viel eingelagert (MB) */
@@ -78,7 +85,8 @@ public class CompressBench2 {
 	private static double frontTimeTol = TIME_TOL;
 	private static double frontSizeTol = SIZE_TOL;
 	private static boolean testArchives = true;
-	private static boolean pruneFlatDims = true;
+	/** Sweep-Dimensionen ohne Wirkung, erfolglose Schrittarten, Nachbarn geschlagener Frontpunkte auslassen */
+	private static boolean prune = true;
 	private static boolean dryRun = false;
 	private static boolean compareOnly = false;
 	private static boolean compareAfter = true;
@@ -97,6 +105,8 @@ public class CompressBench2 {
 	private static final List<Result> results = new ArrayList<>();
 	private static final Map<String, Result> byKey = new HashMap<>();
 	private static String outName;
+	/** Zusammenfassung der Suche für den Bericht */
+	private static final List<String> searchNotes = new ArrayList<>();
 	/** Eigenschaften dieser Maschine und dieses Laufs */
 	private static RunData machine;
 	private static long startMS;
@@ -1009,64 +1019,252 @@ public class CompressBench2 {
 	}
 
 	/**
-	 * Nachbarschaftssuche: jeder Punkt der Pareto-Front einer Familie wird einmal expandiert
-	 * (Level ±1, Threads ±1 Stufe, jeder Parameter ±1 Stufe bzw. alle Alternativen bei kategorischen).
-	 * Ende, wenn keine Familie mehr unexpandierte Frontpunkte hat.
+	 * Best-First-Nachbarschaftssuche ohne Runden: jeder neue Punkt der Pareto-Front einer Familie wird sofort expandiert
+	 * (Level ±1, Threads ±1 Stufe, jeder Parameter ±1 Stufe bzw. alle Alternativen bei kategorischen), nicht erst, wenn
+	 * alle Nachbarn der vorigen Front gemessen sind. Die Familien kommen reihum dran, so verteilt sich das Budget
+	 * gleichmäßig. Reihenfolge innerhalb einer Familie:
+	 * <ol>
+	 * <li>Momentum: derselbe Schritt, mit dem der Frontpunkt gefunden wurde, eine Stufe weiter</li>
+	 * <li>bisherige Trefferquote der Schrittart (Treffer = neuer Frontpunkt)</li>
+	 * <li>Einreihungsfolge</li>
+	 * </ol>
+	 * Ohne --no-prune entfallen außerdem
+	 * <ul>
+	 * <li>Nachbarn, deren Ausgangspunkt bis zur Messung deutlich geschlagen wurde (PARENT_TIME_MARGIN und
+	 *     PARENT_SIZE_MARGIN): mit Runden ging fast die Hälfte der Suchzeit in solche Nachbarn</li>
+	 * <li>Schrittarten mit weniger als PRUNE_HIT_RATE Treffern nach PRUNE_MIN_TRIES Versuchen, z.B. weniger Threads
+	 *     bei Wandzeit als Ziel. Die Statistik wird aus den übernommenen Ergebnissen früherer Läufe nachgespielt.</li>
+	 * </ul>
+	 * Ende, wenn keine Familie mehr Kandidaten hat.
 	 */
 	private static void search( Inputs in) {
-		Set<String> expanded = new HashSet<>();
-		Map<Family, Set<String>> flat = new EnumMap<>( Family.class);
-		for ( Family f : families) {
-			flat.put( f, pruneFlatDims ? flatDims( f) : Collections.<String>emptySet());
-			if ( !flat.get( f).isEmpty()) {
-				System.out.println( f + ": no effect in sweep, not searched: " + flat.get( f));
-			}
+		new Search().run( in);
+	}
+
+	/** ein Kandidat der Suche: Nachbar eines Frontpunkts */
+	private static final class Step {
+		final Config config;
+		/** der Frontpunkt, von dem aus der Schritt geht */
+		final Config parent;
+		/** Schrittart, z.B. "fb+", "mf=bt5", "threads-" */
+		final String type;
+		/** Schritte seit der Front bei Suchbeginn, als Phase "search" + generation mitgeschrieben */
+		final int generation;
+		final long seq;
+
+		Step( Config config, Config parent, String type, int generation, long seq) {
+			this.config = config;
+			this.parent = parent;
+			this.type = type;
+			this.generation = generation;
+			this.seq = seq;
 		}
-		for ( int round = 1;  ;  round++) {
-			// reihum über Familien, darin reihum über Frontpunkte: das Budget verteilt sich gleichmäßig
-			List<Deque<Config>> familyQueues = new ArrayList<>();
+	}
+
+	private static final class Search {
+		final Map<Family, Set<String>> flat = new EnumMap<>( Family.class);
+		final Map<Family, List<Result>> fronts = new EnumMap<>( Family.class);
+		final Map<Family, List<Step>> queues = new EnumMap<>( Family.class);
+		/** "Familie Schrittart" → { Versuche, Treffer } */
+		final Map<String, int[]> stats = new TreeMap<>();
+		/** Konfiguration → Schrittart, mit der sie auf die Front kam */
+		final Map<String, String> arrival = new HashMap<>();
+		final Set<String> expanded = new HashSet<>();
+		final Set<String> prunedTypes = new HashSet<>();
+		long seq;
+		int measured, hits, parentBeaten, typePruned;
+
+		void run( Inputs in) {
 			for ( Family f : families) {
-				List<Deque<Config>> pointQueues = new ArrayList<>();
-				for ( Result r : paretoFront( resultsOf( f))) {
-					if ( expanded.add( r.config.key)) {
-						pointQueues.add( new ArrayDeque<>( neighbors( r.config, flat.get( f))));
+				flat.put( f, prune ? flatDims( f) : Collections.<String>emptySet());
+				if ( !flat.get( f).isEmpty()) {
+					System.out.println( f + ": no effect in sweep, not searched: " + flat.get( f));
+				}
+				fronts.put( f, new ArrayList<>());
+				queues.put( f, new ArrayList<>());
+			}
+			int learned = learn();
+			if ( learned > 0) {
+				System.out.println( "step statistics from " + learned + " earlier search results"
+						+ ( prune ? ", pruned: " + prunedStats() : ""));
+			}
+			for ( Family f : families) {
+				for ( Result r : fronts.get( f)) {
+					expand( r.config, 0);
+				}
+				System.out.println( "search " + f + ": " + fronts.get( f).size() + " front points, "
+						+ queues.get( f).size() + " candidates");
+			}
+			while ( true) {
+				boolean any = false;
+				for ( Family f : families) {
+					Step s = next( f);
+					if ( s == null) {
+						continue;
+					}
+					any = true;
+					if ( !runAll( Collections.singletonList( s.config), "search" + s.generation, in)) {
+						summary( "search stopped");
+						return;
+					}
+					Result r = byKey.get( s.config.key);
+					if ( r == null) {
+						continue;
+					}
+					measured++;
+					boolean hit = addToFront( r);
+					count( f, s.type, hit);
+					if ( hit) {
+						hits++;
+						arrival.put( r.config.key, s.type);
+						expand( r.config, s.generation);
 					}
 				}
-				Deque<Config> fq = new ArrayDeque<>( roundRobin( pointQueues));
-				fq.removeIf( c -> byKey.containsKey( c.key) || !f.valid( c));
-				System.out.println( "search round " + round + ", " + f + ": " + fq.stream().distinct().count() + " neighbors");
-				familyQueues.add( fq);
+				if ( !any) {
+					summary( "search converged");
+					return;
+				}
 			}
-			List<Config> next = roundRobin( familyQueues);
-			if ( next.stream().noneMatch( c -> !byKey.containsKey( c.key) && c.family.valid( c))) {
-				System.out.println( "search converged after " + round + " rounds");
+		}
+
+		/** spielt die vorhandenen Ergebnisse in ihrer Reihenfolge nach: Fronten, Trefferstatistik, Momentum */
+		int learn() {
+			int n = 0;
+			for ( Result r : results) {
+				Family f = r.config.family;
+				if ( !fronts.containsKey( f)) {
+					continue;
+				}
+				String type = null;
+				if ( r.phase.startsWith( "search")) {
+					for ( Result p : fronts.get( f)) {
+						if ( ( type = stepType( p.config, r.config)) != null) {
+							break;
+					}   }
+				}
+				boolean hit = addToFront( r);
+				if ( type != null) {
+					count( f, type, hit);
+					n++;
+					if ( hit) {
+						arrival.put( r.config.key, type);
+				}   }
+			}
+			return n;
+		}
+
+		/** true, wenn r jetzt auf der Front liegt (die Front über alle Ergebnisse = Front über alte Front + r) */
+		boolean addToFront( Result r) {
+			List<Result> candidates = new ArrayList<>( fronts.get( r.config.family));
+			candidates.add( r);
+			List<Result> front = paretoFront( candidates);
+			fronts.put( r.config.family, front);
+			return front.contains( r);
+		}
+
+		void expand( Config c, int generation) {
+			if ( !expanded.add( c.key)) {
 				return;
 			}
-			if ( !runAll( next, "search" + round, in)) {
-				return;
+			for ( Map.Entry<Config, String> n : neighbors( c, flat.get( c.family)).entrySet()) {
+				if ( !byKey.containsKey( n.getKey().key) && c.family.valid( n.getKey())) {
+					queues.get( c.family).add( new Step( n.getKey(), c, n.getValue(), generation + 1, seq++));
+			}   }
+		}
+
+		/** bester noch sinnvoller Kandidat der Familie, null wenn keiner mehr übrig ist */
+		Step next( Family f) {
+			List<Step> q = queues.get( f);
+			Comparator<Step> order = Comparator.<Step>comparingInt( s -> s.type.equals( arrival.get( s.parent.key)) ? 0 : 1)
+					.thenComparingDouble( s -> -hitRate( f, s.type))
+					.thenComparingLong( s -> s.seq);
+			while ( !q.isEmpty()) {
+				Step s = Collections.min( q, order);
+				q.remove( s);
+				if ( byKey.containsKey( s.config.key)) {
+					continue;	// schon über einen anderen Frontpunkt gemessen
+				}
+				if ( prune && parentBeaten( s.parent)) {
+					parentBeaten++;
+					continue;
+				}
+				if ( pruned( f, s.type)) {
+					if ( prunedTypes.add( f + " " + s.type)) {
+						System.out.println( "pruning step " + f + " " + s.type + ": " + hitString( f + " " + s.type));
+					}
+					typePruned++;
+					continue;
+				}
+				return s;
 			}
+			return null;
+		}
+
+		/** ein anderer Frontpunkt ist um mehr als PARENT_TIME_MARGIN schneller und PARENT_SIZE_MARGIN kleiner */
+		boolean parentBeaten( Config parent) {
+			Result p = byKey.get( parent.key);
+			if ( p == null || !p.ok()) {
+				return false;
+			}
+			for ( Result r : fronts.get( parent.family)) {
+				if ( r != p && r.time() * ( 1 + PARENT_TIME_MARGIN) <= p.time() && r.size * ( 1 + PARENT_SIZE_MARGIN) <= p.size) {
+					return true;
+			}   }
+			return false;
+		}
+
+		void count( Family f, String type, boolean hit) {
+			int[] s = stats.computeIfAbsent( f + " " + type, k -> new int[ 2]);
+			s[ 0]++;
+			if ( hit) {
+				s[ 1]++;
+			}
+		}
+		boolean pruned( Family f, String type) {
+			return prune && pruned( stats.get( f + " " + type));
+		}
+		boolean pruned( int[] s) {
+			return s != null && s[ 0] >= PRUNE_MIN_TRIES && s[ 1] < PRUNE_HIT_RATE * s[ 0];
+		}
+		/** geschätzte Trefferquote, ohne Versuche 1/7 (etwa der Durchschnitt aller Schritte) */
+		double hitRate( Family f, String type) {
+			int[] s = stats.get( f + " " + type);
+			return s == null ? 1 / 7.0 : ( s[ 1] + 1.0) / ( s[ 0] + 7.0);
+		}
+		String hitString( String key) {
+			int[] s = stats.get( key);
+			return s[ 1] + " hits in " + s[ 0] + " tries";
+		}
+		String prunedStats() {
+			String list = stats.entrySet().stream().filter( e -> pruned( e.getValue()))
+					.map( e -> e.getKey() + " " + e.getValue()[ 1] + "/" + e.getValue()[ 0])
+					.collect( Collectors.joining( ", "));
+			return list.isEmpty() ? "none" : list;
+		}
+
+		void summary( String what) {
+			searchNotes.clear();
+			searchNotes.add( String.format( Locale.US, "%s: %d measured, %d new front points; skipped %d neighbors of beaten"
+					+ " front points (> %.0f%% time and %.1f%% size), %d of pruned step types (< %.0f%% hits after %d tries)",
+					what, measured, hits, parentBeaten, PARENT_TIME_MARGIN * 100, PARENT_SIZE_MARGIN * 100, typePruned,
+					PRUNE_HIT_RATE * 100, PRUNE_MIN_TRIES));
+			if ( prune) {
+				searchNotes.add( "pruned step types (hits/tries): " + prunedStats());
+			}
+			searchNotes.forEach( System.out::println);
 		}
 	}
 
-	private static List<Config> roundRobin( List<Deque<Config>> queues) {
-		List<Config> list = new ArrayList<>();
-		while ( queues.stream().anyMatch( q -> !q.isEmpty())) {
-			for ( Deque<Config> q : queues) {
-				if ( !q.isEmpty()) {
-					list.add( q.poll());
-		}   }   }
-		return list;
-	}
-
-	private static List<Config> neighbors( Config c, Set<String> skip) {
+	/** Nachbarn von c mit ihrer Schrittart, z.B. "level-", "fb+", "mf=bt5" */
+	private static Map<Config, String> neighbors( Config c, Set<String> skip) {
 		Family f = c.family;
-		List<Config> list = new ArrayList<>();
+		Map<Config, String> map = new LinkedHashMap<>();
 		for ( int l : stepNeighbors( f.levels(), c.level)) {
-			list.add( c.withLevel( l));
+			map.putIfAbsent( c.withLevel( l), stepType( LEVEL, c.level, l, null));
 		}
 		if ( f.multiThreaded) {
 			for ( int t : stepNeighbors( threadsList.stream().mapToInt( Integer::intValue).toArray(), c.threads)) {
-				list.add( c.withThreads( t));
+				map.putIfAbsent( c.withThreads( t), stepType( THREADS, c.threads, t, null));
 			}
 		}
 		for ( Dim d : f.dims) {
@@ -1077,11 +1275,44 @@ public class CompressBench2 {
 			int[] values = d.categorical ? d.candidates() : stepNeighbors( d.candidates(), cur);
 			for ( int v : values) {
 				if ( v != cur) {
-					list.add( c.with( d.name, v));
+					map.putIfAbsent( c.with( d.name, v), stepType( d.name, cur, v, d));
 				}
 			}
 		}
-		return list;
+		return map;
+	}
+
+	/** Schrittart von p nach c, null wenn sie sich nicht in genau einer Angabe unterscheiden */
+	private static String stepType( Config p, Config c) {
+		if ( p.family != c.family) {
+			return null;
+		}
+		List<String> diff = new ArrayList<>();
+		if ( p.level != c.level) {
+			diff.add( LEVEL);
+		}
+		if ( p.threads != c.threads) {
+			diff.add( THREADS);
+		}
+		Set<String> names = new TreeSet<>( p.params.keySet());
+		names.addAll( c.params.keySet());
+		for ( String n : names) {
+			if ( !Objects.equals( p.params.get( n), c.params.get( n))) {
+				diff.add( n);
+		}   }
+		if ( diff.size() != 1) {
+			return null;
+		}
+		String d = diff.get( 0);
+		switch ( d) {
+			case LEVEL:   return stepType( d, p.level, c.level, null);
+			case THREADS: return stepType( d, p.threads, c.threads, null);
+			default:      return stepType( d, p.eff( d), c.eff( d), p.family.dim( d));
+		}
+	}
+
+	private static String stepType( String name, int from, int to, Dim d) {
+		return d != null && d.categorical ? name + "=" + d.format( to) : name + ( to > from ? "+" : "-");
 	}
 
 	/** nächstkleinerer und nächstgrößerer Kandidat zu cur (cur muss nicht in values sein) */
@@ -1140,18 +1371,17 @@ public class CompressBench2 {
 				if ( cur == null || r.size < cur.size || r.size == cur.size && r.time() < cur.time()) {
 					boxes.put( k, r);
 		}   }   }
+		// nach Zeitbox, dann Größenbox sortiert ist eine Box dominiert, wenn eine Box davor keine größere Größenbox hat
+		List<Result> reps = new ArrayList<>( boxes.values());
+		reps.sort( Comparator.<Result>comparingDouble( r -> box( r.time(), frontTimeTol))
+				.thenComparingDouble( r -> box( r.size, frontSizeTol)));
 		List<Result> front = new ArrayList<>();
-		for ( Result a : boxes.values()) {
-			double ta = box( a.time(), frontTimeTol), sa = box( a.size, frontSizeTol);
-			boolean dominated = false;
-			for ( Result b : boxes.values()) {
-				double tb = box( b.time(), frontTimeTol), sb = box( b.size, frontSizeTol);
-				if ( b != a && tb <= ta && sb <= sa) {	// verschiedene Boxen: mindestens eine Nummer echt kleiner
-					dominated = true;
-					break;
-			}   }
-			if ( !dominated) {
-				front.add( a);
+		double minSize = Double.POSITIVE_INFINITY;
+		for ( Result r : reps) {
+			double s = box( r.size, frontSizeTol);
+			if ( s < minSize) {
+				front.add( r);
+				minSize = s;
 		}   }
 		front.sort( Comparator.comparingLong( Result::time));
 		return front;
@@ -1194,7 +1424,7 @@ public class CompressBench2 {
 						break;
 					}
 					case "no-test":   testArchives = false; break;
-					case "no-prune":  pruneFlatDims = false; break;
+					case "no-prune":  prune = false; break;
 					case "dry-run":   dryRun = true; break;
 					case "compare":   compareOnly = true; break;
 					case "no-compare": compareAfter = false; break;
@@ -1864,6 +2094,11 @@ public class CompressBench2 {
 			if ( !flat.isEmpty()) {
 				out.println( "no effect around " + f.anchor().key + ": " + flat);
 			}
+		}
+		if ( !searchNotes.isEmpty()) {
+			out.println();
+			out.println( "=== search");
+			searchNotes.forEach( out::println);
 		}
 		long disturbed = results.stream().filter( Result::disturbed).count();
 		out.println();
