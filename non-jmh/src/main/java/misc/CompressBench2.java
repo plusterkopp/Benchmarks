@@ -28,7 +28,7 @@ import java.util.zip.CRC32;
  * </ol>
  * Aufruf: {@code CompressBench2 [--methods=LZMA2,PPMD,BZIP2,XZ,ZSTD] [--phases=baseline,sweep,search]
  * [--budget=Minuten] [--repeat=N] [--tmp=DIR] [--objective=wall|cpu] [--threads=1,4,16] [--no-test] [--no-prune]
- * [--dry-run] [--no-compare] [--rerun=disturbed,front,XZ,...] [--tol=Zeit%[,Größe%]] [Dateien/Verzeichnisse...]},
+ * [--dry-run] [--no-compare] [--rerun=disturbed,front,XZ,...] [--ignore-version=zstd,xz,7zz] [--tol=Zeit%[,Größe%]] [Dateien/Verzeichnisse...]},
  * nur Vergleich: {@code CompressBench2 --compare}
  * <br>
  * Ohne Dateien: alle *.log im aktuellen Verzeichnis. 7z bekommt die Einzeldateien (solid), xz und zstd ein
@@ -93,6 +93,10 @@ public class CompressBench2 {
 	private static String[] mainArgs = new String[ 0];
 	/** was aus früheren Läufen neu gemessen werden soll: disturbed, front, Familiennamen */
 	private static Set<String> rerun = new HashSet<>();
+	/** Werkzeuge (7zz, xz, zstd), deren Versionsunterschied beim Wiederverwenden früherer Ergebnisse ignoriert wird */
+	private static final Set<String> ignoreVersion = new HashSet<>();
+	/** Hinweise für den Bericht, z.B. trotz anderer Werkzeugversion übernommene Ergebnisse */
+	private static final List<String> runNotes = new ArrayList<>();
 	private static final List<Config> rerunConfigs = new ArrayList<>();
 	private static List<Integer> threadsList = defaultThreads();
 
@@ -1425,6 +1429,9 @@ public class CompressBench2 {
 					}
 					case "no-test":   testArchives = false; break;
 					case "no-prune":  prune = false; break;
+					case "ignore-version":
+						ignoreVersion.addAll( Arrays.asList( value.toLowerCase().split( ",")));
+						break;
 					case "dry-run":   dryRun = true; break;
 					case "compare":   compareOnly = true; break;
 					case "no-compare": compareAfter = false; break;
@@ -1513,6 +1520,8 @@ public class CompressBench2 {
 		static final String MAGIC = "#CompressBench2";
 		/** bestimmen die Vergleichbarkeit: andere Werte = andere Maschine bzw. andere Werkzeugversion */
 		static final String[] IDENTITY = { "host", "cpu", "threads", "ramGB", "7zz", "xz", "zstd"};
+		/** die Hardware allein (ohne Werkzeugversionen): Voraussetzung dafür, Ergebnisse wiederzuverwenden */
+		static final int HARDWARE_FIELDS = 4;
 
 		final Map<String, String> info = new LinkedHashMap<>();
 		final List<Result> results = new ArrayList<>();
@@ -1526,6 +1535,9 @@ public class CompressBench2 {
 		}
 		String groupKey() {
 			return Arrays.stream( IDENTITY).map( this::get).collect( Collectors.joining( "|"));
+		}
+		String hardwareKey() {
+			return Arrays.stream( IDENTITY).limit( HARDWARE_FIELDS).map( this::get).collect( Collectors.joining( "|"));
 		}
 		String corpus() {
 			return get( "corpus");
@@ -1818,21 +1830,40 @@ public class CompressBench2 {
 		}
 	}
 
-	/** Ergebnisse derselben Maschine und desselben Korpus übernehmen: werden nicht wiederholt und fließen in die Suche ein */
+	/**
+	 * Ergebnisse derselben Maschine und desselben Korpus übernehmen: werden nicht wiederholt und fließen in die Suche ein.
+	 * Die Werkzeugversion zählt je Familie: ein neues zstd macht nur die zstd-Ergebnisse unbrauchbar, nicht die von 7zz und xz.
+	 */
 	private static void resume( List<RunData> runs) {
 		for ( RunData d : runs) {
-			if ( !d.groupKey().equals( machine.groupKey()) || !d.corpus().equals( machine.corpus())) {
+			if ( !d.hardwareKey().equals( machine.hardwareKey()) || !d.corpus().equals( machine.corpus())) {
 				continue;
+			}
+			Set<Family> usable = EnumSet.noneOf( Family.class);
+			for ( Family f : families) {
+				boolean same = d.get( f.tool).equals( machine.get( f.tool));
+				long n = d.results.stream().filter( r -> r.config.family == f).count();
+				String what = n + " " + f + " results from " + d.files + ": " + f.tool + " was '" + d.get( f.tool)
+						+ "', is '" + machine.get( f.tool) + "'";
+				if ( same || ignoreVersion.contains( f.tool)) {
+					usable.add( f);
+					if ( !same && n > 0) {
+						System.out.println( "reusing despite --ignore-version " + what);
+						runNotes.add( "reused " + what + " (--ignore-version)");
+					}
+				} else if ( n > 0) {
+					System.out.println( "not reusing " + what + " (--ignore-version=" + f.tool + " to reuse)");
+				}
 			}
 			Set<String> front = new HashSet<>();
 			if ( rerun.contains( "front")) {
-				for ( Family f : families) {
+				for ( Family f : usable) {
 					d.results.stream().filter( r -> r.config.family == f).collect( Collectors.collectingAndThen(
 							Collectors.toList(), CompressBench2::paretoFront)).forEach( r -> front.add( r.config.key));
 			}   }
 			int count = 0;
 			for ( Result r : d.results) {
-				if ( !families.contains( r.config.family) || byKey.containsKey( r.config.key)) {
+				if ( !usable.contains( r.config.family) || byKey.containsKey( r.config.key)) {
 					continue;
 				}
 				boolean again = rerun.contains( r.config.family.name())
@@ -2094,6 +2125,11 @@ public class CompressBench2 {
 			if ( !flat.isEmpty()) {
 				out.println( "no effect around " + f.anchor().key + ": " + flat);
 			}
+		}
+		if ( !runNotes.isEmpty()) {
+			out.println();
+			out.println( "=== notes");
+			runNotes.forEach( out::println);
 		}
 		if ( !searchNotes.isEmpty()) {
 			out.println();
