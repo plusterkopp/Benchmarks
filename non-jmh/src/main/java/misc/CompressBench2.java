@@ -53,7 +53,7 @@ public class CompressBench2 {
 	/** neue Spalten nur hinten anfügen: ältere CSVs bleiben lesbar */
 	private static final String CSV_HEADER = String.join( CSV_SEP, "Family", "Level", "Threads", "Params", "Phase",
 			"InputBytes", "Size", "Ratio", "WallMs", "UserMs", "SysMs", "MaxRssMB", "TestWallMs", "TestRssMB",
-			"Status", "Command", "MajFaults", "InvCtxSw", "OtherCpuMs", "OtherPct", "SwapInMB");
+			"Status", "Command", "MajFaults", "InvCtxSw", "OtherCpuMs", "OtherPct", "SwapInMB", "Step");
 	/** Größenunterschied, ab dem ein Parameter im Sweep als wirksam gilt */
 	private static final double SIZE_TOL = 0.001;
 	/** Zeitunterschied, ab dem ein Parameter im Sweep als wirksam gilt (Messrauschen) */
@@ -97,6 +97,8 @@ public class CompressBench2 {
 	private static final Set<String> ignoreVersion = new HashSet<>();
 	/** Hinweise für den Bericht, z.B. trotz anderer Werkzeugversion übernommene Ergebnisse */
 	private static final List<String> runNotes = new ArrayList<>();
+	/** Konfiguration → Schrittart für die nächste Messung, landet im CSV: ein Neustart zählt dieselben Schritte wie der Lauf */
+	private static final Map<String, String> pendingSteps = new HashMap<>();
 	private static final List<Config> rerunConfigs = new ArrayList<>();
 	private static List<Integer> threadsList = defaultThreads();
 
@@ -727,6 +729,8 @@ public class CompressBench2 {
 		Measure test;
 		String status = "ok";
 		String command = "";
+		/** Schrittart der Suche, die zu dieser Messung geführt hat (z.B. "fb+"), sonst null */
+		String step;
 
 		Result( Config config, String phase, long inputBytes) {
 			this.config = config;
@@ -833,6 +837,7 @@ public class CompressBench2 {
 
 	private static Result runConfig( Config c, String phase, Inputs in) {
 		Result r = new Result( c, phase, in.totalSize);
+		r.step = pendingSteps.remove( c.key);
 		File archive = new File( tmpDir, COMPRESS_BENCH + "tmp" + c.family.suffix);
 		List<String> args = c.family.compressArgs( c, archive, in);
 		r.command = String.join( " ", args);
@@ -1096,8 +1101,9 @@ public class CompressBench2 {
 				for ( Result r : fronts.get( f)) {
 					expand( r.config, 0);
 				}
+				long left = queues.get( f).stream().filter( s -> !pruned( f, s.type)).count();
 				System.out.println( "search " + f + ": " + fronts.get( f).size() + " front points, "
-						+ queues.get( f).size() + " candidates");
+						+ queues.get( f).size() + " candidates" + ( prune ? ", " + left + " not pruned" : ""));
 			}
 			while ( true) {
 				boolean any = false;
@@ -1107,6 +1113,7 @@ public class CompressBench2 {
 						continue;
 					}
 					any = true;
+					pendingSteps.put( s.config.key, s.type);
 					if ( !runAll( Collections.singletonList( s.config), "search" + s.generation, in)) {
 						summary( "search stopped");
 						return;
@@ -1131,22 +1138,36 @@ public class CompressBench2 {
 			}
 		}
 
-		/** spielt die vorhandenen Ergebnisse in ihrer Reihenfolge nach: Fronten, Trefferstatistik, Momentum */
+		/**
+		 * spielt die vorhandenen Ergebnisse in ihrer Reihenfolge nach: Fronten, Trefferstatistik, Momentum.
+		 * Die Schrittart steht im CSV (Spalte Step), so zählt ein Neustart genau, was der Lauf gezählt hat, und lässt
+		 * dieselben Schrittarten aus. Für ältere Zeilen ohne Step wird der Ausgangspunkt geschätzt: ein Punkt, der sich in
+		 * genau einer Angabe unterscheidet und irgendwann auf der Front lag (zuerst die aktuelle Front, dann der jüngste).
+		 * Nur die aktuelle Front zu nehmen übersähe Schritte, deren Ausgangspunkt bis zur Messung verdrängt war.
+		 */
 		int learn() {
 			int n = 0;
+			Map<Family, List<Result>> everOnFront = new EnumMap<>( Family.class);
 			for ( Result r : results) {
 				Family f = r.config.family;
 				if ( !fronts.containsKey( f)) {
 					continue;
 				}
-				String type = null;
-				if ( r.phase.startsWith( "search")) {
+				List<Result> ever = everOnFront.computeIfAbsent( f, k -> new ArrayList<>());
+				String type = r.step;
+				if ( type == null && r.phase.startsWith( "search")) {
 					for ( Result p : fronts.get( f)) {
 						if ( ( type = stepType( p.config, r.config)) != null) {
 							break;
 					}   }
+					for ( int i = ever.size() - 1;  type == null && i >= 0;  i--) {
+						type = stepType( ever.get( i).config, r.config);
+					}
 				}
 				boolean hit = addToFront( r);
+				if ( hit) {
+					ever.add( r);
+				}
 				if ( type != null) {
 					count( f, type, hit);
 					n++;
@@ -1823,6 +1844,9 @@ public class CompressBench2 {
 				r.comp.otherPct = Double.parseDouble( a[ 19]);
 				r.comp.swapInMB = Long.parseLong( a[ 20]);
 			}
+			if ( a.length > 21 && !a[ 21].isEmpty()) {
+				r.step = a[ 21];
+			}
 			return r;
 		} catch ( Exception e) {
 			System.out.println( "not a result: " + line + " (" + e + ")");
@@ -1870,6 +1894,9 @@ public class CompressBench2 {
 						|| r.ok() && ( rerun.contains( "disturbed") && r.disturbed() || front.contains( r.config.key));
 				if ( again) {
 					rerunConfigs.add( r.config);
+					if ( r.step != null) {
+						pendingSteps.put( r.config.key, r.step);	// die Nachmessung zählt als derselbe Suchschritt
+					}
 				} else {
 					results.add( r);
 					byKey.put( r.config.key, r);
@@ -2104,7 +2131,8 @@ public class CompressBench2 {
 				String.valueOf( r.test != null && r.test.maxRssKB >= 0 ? r.test.maxRssKB / 1024 : -1),
 				r.status, r.command,
 				String.valueOf( r.comp.majFaults), String.valueOf( r.comp.invCtxSw), String.valueOf( r.comp.otherCpuMS),
-				String.format( Locale.US, "%.1f", r.comp.otherPct), String.valueOf( r.comp.swapInMB)));
+				String.format( Locale.US, "%.1f", r.comp.otherPct), String.valueOf( r.comp.swapInMB),
+				r.step != null ? r.step : ""));
 	}
 
 	/** Pareto-Fronten gesamt und je Familie, auf Konsole und in compressBench2-...-pareto.txt */
