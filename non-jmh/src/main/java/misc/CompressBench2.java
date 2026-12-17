@@ -222,16 +222,15 @@ public class CompressBench2 {
 			return v != null ? v : family.def( this, dim);
 		}
 
-		/** setzt dim=value; entspricht der Wert dem Default, fällt der Parameter weg */
+		/**
+		 * setzt dim=value und normalisiert: auch andere Parameter, deren Default von dim abhängt (c von d, bs von dict,
+		 * mc von fb ...), fallen weg, wenn sie jetzt ihrem Default entsprechen. Sonst bekäme dieselbe Messung einen anderen
+		 * Schlüssel als beim Einlesen aus dem CSV und würde erneut gemessen.
+		 */
 		Config with( String dim, int value) {
 			TreeMap<String, Integer> p = new TreeMap<>( params);
-			p.remove( dim);
-			Config base = new Config( family, level, threads, p);
-			if ( base.eff( dim) == value) {
-				return base;
-			}
 			p.put( dim, value);
-			return new Config( family, level, threads, p);
+			return new Config( family, level, threads, p).normalized();
 		}
 		Config withLevel( int l) {
 			return new Config( family, l, threads, params).normalized();
@@ -239,12 +238,19 @@ public class CompressBench2 {
 		Config withThreads( int t) {
 			return new Config( family, level, t, params);
 		}
+		/**
+		 * ohne explizite Parameter, die bei den übrigen Werten ihrem Default entsprechen. Ändert nur den Schlüssel, nicht
+		 * die Messung: der effektive Wert bleibt gleich, also auch die Defaults, die von ihm abhängen.
+		 */
 		Config normalized() {
-			Config c = this;
-			for ( Map.Entry<String, Integer> e : params.entrySet()) {
-				c = c.with( e.getKey(), e.getValue());
+			TreeMap<String, Integer> p = new TreeMap<>( params);
+			for ( String d : params.keySet()) {
+				Integer v = p.remove( d);
+				if ( new Config( family, level, threads, p).eff( d) != v) {
+					p.put( d, v);
+				}
 			}
-			return c;
+			return p.equals( params) ? this : new Config( family, level, threads, p);
 		}
 
 		String paramString() {
