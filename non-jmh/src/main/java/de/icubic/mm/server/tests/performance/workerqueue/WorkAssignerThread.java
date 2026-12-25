@@ -2,10 +2,13 @@ package de.icubic.mm.server.tests.performance.workerqueue;
 
 import de.icubic.mm.bench.base.*;
 import de.icubic.mm.server.utils.*;
-import net.openhft.affinity.*;
-import net.openhft.affinity.AffinityManager.*;
-import net.openhft.affinity.impl.*;
-import net.openhft.affinity.impl.LayoutEntities.*;
+import de.pkmd.affinity.Affinity;
+import de.pkmd.affinity.CpuLayout;
+import de.pkmd.affinity.IAffinity;
+import de.pkmd.affinity.IDefaultLayoutAffinity;
+import de.pkmd.affinity.impl.LayoutEntities.LayoutEntity;
+import de.pkmd.affinity.impl.LayoutEntities.Socket;
+import de.pkmd.affinity.impl.VanillaCpuLayout;
 
 import java.util.*;
 import java.util.concurrent.atomic.*;

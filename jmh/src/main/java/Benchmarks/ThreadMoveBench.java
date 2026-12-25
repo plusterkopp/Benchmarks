@@ -1,8 +1,10 @@
 package Benchmarks;
 
-import net.openhft.affinity.*;
-import net.openhft.affinity.impl.*;
-import net.openhft.affinity.impl.LayoutEntities.*;
+import de.pkmd.affinity.*;
+import de.pkmd.affinity.impl.ApicCpuInfo;
+import de.pkmd.affinity.impl.LayoutEntities.Core;
+import de.pkmd.affinity.impl.LayoutEntities.Socket;
+import de.pkmd.affinity.impl.VanillaCpuLayout;
 import org.openjdk.jmh.annotations.*;
 import org.openjdk.jmh.runner.*;
 import org.openjdk.jmh.runner.options.*;
@@ -19,7 +21,7 @@ import java.util.concurrent.*;
 public class ThreadMoveBench {
 
 	IAffinity aff = Affinity.getAffinityImpl();;
-	IDefaultLayoutAffinity	idla = (IDefaultLayoutAffinity) aff;
+	IDefaultLayoutAffinity idla = (IDefaultLayoutAffinity) aff;
 	CpuLayout layout = idla.getDefaultLayout();
 	int	currentCPUid = 0;
 

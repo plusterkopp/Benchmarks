@@ -1,8 +1,8 @@
 package de.icubic.mm.server.tests.performance.workerqueue;
 
-import net.openhft.affinity.impl.LayoutEntities.*;
+import de.pkmd.affinity.impl.LayoutEntities.LayoutEntity;
 
-import java.util.concurrent.*;
+import java.util.concurrent.BlockingQueue;
 
 public interface IWorkQueue {
 
@@ -26,7 +26,7 @@ public interface IWorkQueue {
 
 	public  void waitForWorkersCreated() throws InterruptedException;
 
-	public  LayoutEntity getLayoutEntityFor( int threadIndex);
+	public LayoutEntity getLayoutEntityFor(int threadIndex);
 
 	public void createQueue(int threadIndex);
 

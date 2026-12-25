@@ -1,12 +1,15 @@
 package de.icubic.mm.server.tests.performance.workerqueue;
 
-import de.icubic.mm.bench.base.*;
-import de.icubic.mm.server.tests.performance.workerqueue.WorkerQueueFactory.*;
-import net.openhft.affinity.*;
+import de.icubic.mm.bench.base.BenchLogger;
+import de.icubic.mm.server.tests.performance.workerqueue.WorkerQueueFactory.EWorkQueueType;
 
-import java.io.*;
-import java.text.*;
-import java.util.*;
+import java.io.File;
+import java.text.DateFormat;
+import java.text.DecimalFormat;
+import java.text.NumberFormat;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
 
 public class MainClass {
 
@@ -19,7 +22,7 @@ public class MainClass {
 
 	public static void main( String[] args) {
 
-		if ( args.length !=5) {
+		if ( args.length != 5) {
 			BenchLogger.sysout( "Incorrect usage");
 			BenchLogger.sysout( "Usage -> java MainClass " + "<number of threads> <number of queues> <number of task> <job size in NS> <machine name>");
 			System.exit( - 1);
@@ -47,7 +50,7 @@ public class MainClass {
 
 		Task[]	tasks;
 
-		BenchLogger.sysinfo( AffinityLock.dumpLocks());
+//		BenchLogger.sysinfo( AffinityManager.getInstance().dumpLayout());
 		BenchLogger.sysinfo( "Creating " + lnf.format( totalTasks) + " jobs ");
 		tasks = WorkAssignerThread.createTasks( totalTasks);
 		BenchLogger.sysout( "warmup");

@@ -6,9 +6,9 @@ import com.lmax.disruptor.dsl.ProducerType;
 import de.icubic.mm.bench.base.BenchLogger;
 import de.icubic.mm.communication.util.AddThreadBeforeQueuingThreadPoolExecutor;
 import de.icubic.mm.server.utils.AffinityThread;
-import net.openhft.affinity.AffinityManager;
-import net.openhft.affinity.impl.LayoutEntities.LayoutEntity;
-import net.openhft.affinity.impl.LayoutEntities.Socket;
+import de.pkmd.affinity.AffinityManager;
+import de.pkmd.affinity.impl.LayoutEntities.LayoutEntity;
+import de.pkmd.affinity.impl.LayoutEntities.Socket;
 
 import java.text.NumberFormat;
 import java.util.ArrayList;
@@ -364,7 +364,7 @@ public class DisruptorQueue implements IWorkQueue {
 	}
 
 	@Override
-	public LayoutEntity getLayoutEntityFor( int threadIndex) {
+	public LayoutEntity getLayoutEntityFor(int threadIndex) {
 		return null;
 	}
 

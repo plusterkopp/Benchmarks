@@ -3,9 +3,11 @@ package de.icubic.mm.server.tests.performance.workerqueue;
 import de.icubic.mm.bench.base.*;
 import de.icubic.mm.server.tests.performance.workerqueue.WorkerQueueFactory.*;
 import de.icubic.mm.server.utils.*;
-import net.openhft.affinity.*;
-import net.openhft.affinity.impl.*;
-import net.openhft.affinity.impl.LayoutEntities.*;
+import de.pkmd.affinity.Affinity;
+import de.pkmd.affinity.IAffinity;
+import de.pkmd.affinity.IDefaultLayoutAffinity;
+import de.pkmd.affinity.impl.LayoutEntities.Socket;
+import de.pkmd.affinity.impl.VanillaCpuLayout;
 
 import java.io.*;
 import java.text.*;
@@ -36,7 +38,7 @@ public class MainClassAff {
 			return;
 		}
 		IDefaultLayoutAffinity	waff = ( IDefaultLayoutAffinity) aff;
-		VanillaCpuLayout layout = ( VanillaCpuLayout) waff.getDefaultLayout();
+		VanillaCpuLayout layout = (VanillaCpuLayout) waff.getDefaultLayout();
 		int nThreads = layout.cpus();
 		int nQueues = layout.sockets();
 		int totalTasks = Integer.parseInt( args[ 2]);

@@ -2,9 +2,10 @@ package de.icubic.mm.server.tests.performance.workerqueue;
 
 import de.icubic.mm.bench.base.*;
 import de.icubic.mm.server.utils.*;
-import net.openhft.affinity.*;
-import net.openhft.affinity.impl.LayoutEntities.*;
-import net.openhft.affinity.impl.*;
+import de.pkmd.affinity.*;
+import de.pkmd.affinity.impl.LayoutEntities.LayoutEntity;
+import de.pkmd.affinity.impl.LayoutEntities.Socket;
+import de.pkmd.affinity.impl.VanillaCpuLayout;
 
 import java.util.*;
 import java.util.concurrent.*;
@@ -59,8 +60,8 @@ public abstract class AWorkQueue implements IWorkQueue {
 			int cpu = Affinity.getCpu();
 			IAffinity aff = Affinity.getAffinityImpl();
 			if ( aff instanceof IDefaultLayoutAffinity) {
-				IDefaultLayoutAffinity	idla = (IDefaultLayoutAffinity) aff;
-				CpuLayout	layout = idla.getDefaultLayout();
+				IDefaultLayoutAffinity idla = (IDefaultLayoutAffinity) aff;
+				CpuLayout layout = idla.getDefaultLayout();
 				if (layout instanceof VanillaCpuLayout) {
 					VanillaCpuLayout vl = (VanillaCpuLayout) layout;
 					BenchLogger.sysinfo( Thread.currentThread().getName() + " running on: " + vl.getCPUInfo(cpu));
@@ -190,9 +191,9 @@ public abstract class AWorkQueue implements IWorkQueue {
 		return nThreads;
 	}
 
-	public LayoutEntity setAffinityFor( Object key) { // binde alle Threads eines key an den gleichen Sockel
+	public LayoutEntity setAffinityFor(Object key) { // binde alle Threads eines key an den gleichen Sockel
 		final AffinityManager am = AffinityManager.getInstance();
-		if ( AffinityLock.cpuLayout().sockets() < 2) {	// gibt nur einen Sockel, binde den Thread an einen Kern
+		if ( am.getNumSockets() < 2) {	// gibt nur einen Sockel, binde den Thread an einen Kern
 			return am.getSocket( 0);
 		}
 		int	queueIndex = getQueueIndex( key);

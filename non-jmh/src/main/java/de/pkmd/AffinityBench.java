@@ -1,8 +1,8 @@
 package de.pkmd;
 
-import net.openhft.affinity.*;
-import net.openhft.affinity.impl.WindowsCpuLayout;
-import net.openhft.affinity.impl.WindowsJNAAffinity;
+import de.pkmd.affinity.*;
+import de.pkmd.affinity.impl.WindowsCpuLayout;
+import de.pkmd.affinity.impl.WindowsJNAAffinity;
 
 import java.text.DecimalFormat;
 import java.text.NumberFormat;

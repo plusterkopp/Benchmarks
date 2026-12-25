@@ -4,8 +4,10 @@
 package de.icubic.mm.server.utils;
 
 import de.icubic.mm.bench.base.*;
-import net.openhft.affinity.*;
-import net.openhft.affinity.impl.LayoutEntities.*;
+import de.pkmd.affinity.*;
+import de.pkmd.affinity.impl.LayoutEntities.LayoutEntity;
+import de.pkmd.affinity.impl.LayoutEntities.NumaNode;
+import de.pkmd.affinity.impl.LayoutEntities.Socket;
 
 import java.util.*;
 import java.util.function.*;
@@ -49,7 +51,7 @@ public class AffinityThread extends Thread {
 		if ( cpuId < 0) {
 			return "";
 		}
-		CpuLayout layout = AffinityLock.cpuLayout();
+		CpuLayout layout = AffinityManager.getInstance().getLayout();
 		int	coreId = layout.coreId( cpuId);
 		int	socketId = layout.socketId( cpuId);
 
@@ -225,14 +227,25 @@ public class AffinityThread extends Thread {
 		return getLocation( cpuId);
 	}
 
-	public static int getNumSockets() {
+	public static int getFromDefaultLayout( ToIntFunction<CpuLayout> getter, int defaultValue) {
 		IAffinity aff = Affinity.getAffinityImpl();
 		if (aff instanceof IDefaultLayoutAffinity) {
 			IDefaultLayoutAffinity idl = (IDefaultLayoutAffinity) aff;
-			CpuLayout	layout = idl.getDefaultLayout();
-			return layout.sockets();
+			CpuLayout layout = idl.getDefaultLayout();
+			return getter.applyAsInt( layout);
 		}
-		return 1;
+		return defaultValue;
+	}
+
+	public static int getNumSockets() {
+		return getFromDefaultLayout( l -> l.sockets(), 1);
+//		IAffinity aff = Affinity.getAffinityImpl();
+//		if (aff instanceof IDefaultLayoutAffinity) {
+//			IDefaultLayoutAffinity idl = (IDefaultLayoutAffinity) aff;
+//			CpuLayout layout = idl.getDefaultLayout();
+//			return layout.sockets();
+//		}
+//		return 1;
 	}
 
 	public static Socket getOtherSocket( Socket socket) {
@@ -247,16 +260,18 @@ public class AffinityThread extends Thread {
 	}
 
 	public static int getCoresPerSocket() {
-		return 	AffinityLock.cpuLayout().coresPerSocket();
+		return getFromDefaultLayout( l -> l.coresPerSocket(), 1);
+//		return 	AffinityLock.cpuLayout().coresPerSocket();
 	}
 
 	public static int getThreadsPerCore() {
-		return 	AffinityLock.cpuLayout().threadsPerCore();
+		return getFromDefaultLayout( l -> l.threadsPerCore(), 1);
+//		return 	AffinityLock.cpuLayout().threadsPerCore();
 	}
 
 	public static int getThreadsPerSocket() {
-		final CpuLayout cpuLayout = AffinityLock.cpuLayout();
-		return 	cpuLayout.threadsPerCore() * cpuLayout.coresPerSocket();
+		return getCoresPerSocket() * getThreadsPerCore();
+//		return 	cpuLayout.threadsPerCore() * cpuLayout.coresPerSocket();
 	}
 
 	public static int getNumThreadsOnNode( NumaNode node) {

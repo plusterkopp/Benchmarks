@@ -1,8 +1,8 @@
 package Benchmarks;
 
 
-import net.openhft.affinity.*;
-import net.openhft.affinity.impl.LayoutEntities.*;
+import de.pkmd.affinity.*;
+import de.pkmd.affinity.impl.LayoutEntities.LayoutEntity;
 import org.openjdk.jmh.annotations.*;
 
 import java.text.*;

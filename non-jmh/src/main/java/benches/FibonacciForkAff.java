@@ -2,7 +2,7 @@ package benches;
 
 
 import de.icubic.mm.bench.base.*;
-import net.openhft.affinity.*;
+import de.pkmd.affinity.*;
 
 import java.text.*;
 import java.util.*;
@@ -349,4 +349,3 @@ public class FibonacciForkAff extends RecursiveTask<Long> {
 	}
 
 }
-

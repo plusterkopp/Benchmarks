@@ -6,10 +6,9 @@ package benches;
 
 import de.icubic.mm.bench.base.*;
 import de.icubic.mm.server.utils.*;
-import net.openhft.affinity.*;
-import net.openhft.affinity.impl.*;
-import net.openhft.affinity.impl.WindowsJNAAffinity.*;
-import net.openhft.affinity.impl.WindowsJNAAffinity.PROCESSOR_NUMBER.*;
+import de.pkmd.affinity.Affinity;
+import de.pkmd.affinity.IAffinity;
+import de.pkmd.affinity.impl.WindowsJNAAffinity;
 
 import java.text.*;
 import java.util.*;
@@ -27,7 +26,7 @@ public class GetCurrentCPUBench {
 		lnf.setGroupingUsed( true);
 	};
 
-	static final IAffinity	AffinityImpl = Affinity.getAffinityImpl();
+	static final IAffinity AffinityImpl = Affinity.getAffinityImpl();
 	static final WindowsJNAAffinity WinImpl = WindowsJNAAffinity.INSTANCE;
 
 	static int	runSize = 1000;
@@ -72,7 +71,8 @@ public class GetCurrentCPUBench {
 		@Override
 		public void run() {
 			for ( int i = runSize;  i >= 0;  --i) {
-				PROCESSOR_NUMBER.ByReference procNum = new ByReference();
+				WindowsJNAAffinity.PROCESSOR_NUMBER.ByReference
+					procNum = new WindowsJNAAffinity.PROCESSOR_NUMBER.ByReference();
 				WinImpl.getCurrentProcessorNumber( procNum);
 			}
 		}
@@ -80,16 +80,16 @@ public class GetCurrentCPUBench {
 
 	final IBenchRunnable	structTL = new BenchRunnable( "struct no acc") {
 
-		ThreadLocal<PROCESSOR_NUMBER.ByReference> pnTL = new ThreadLocal<PROCESSOR_NUMBER.ByReference>() {
+		ThreadLocal<WindowsJNAAffinity.PROCESSOR_NUMBER.ByReference> pnTL = new ThreadLocal<WindowsJNAAffinity.PROCESSOR_NUMBER.ByReference>() {
 			@Override
-			protected ByReference initialValue() {
-				return new PROCESSOR_NUMBER.ByReference();
+			protected WindowsJNAAffinity.PROCESSOR_NUMBER.ByReference initialValue() {
+				return new WindowsJNAAffinity.PROCESSOR_NUMBER.ByReference();
 			}
 		};
 		@Override
 		public void run() {
 			for ( int i = runSize;  i >= 0;  --i) {
-				PROCESSOR_NUMBER.ByReference procNum = pnTL.get();
+				WindowsJNAAffinity.PROCESSOR_NUMBER.ByReference procNum = pnTL.get();
 				WinImpl.getCurrentProcessorNumber( procNum);
 			}
 			if ( pnTL.get().group.shortValue() > 1000) {

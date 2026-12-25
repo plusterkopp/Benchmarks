@@ -3,12 +3,16 @@
  */
 package utils;
 
-import net.openhft.affinity.*;
-import net.openhft.affinity.impl.LayoutEntities.*;
+import de.pkmd.affinity.*;
+import de.pkmd.affinity.impl.LayoutEntities.LayoutEntity;
+import de.pkmd.affinity.impl.LayoutEntities.NumaNode;
+import de.pkmd.affinity.impl.LayoutEntities.Socket;
 
 import java.util.*;
-import java.util.function.*;
-import java.util.stream.*;
+import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.ToIntFunction;
+import java.util.stream.Collectors;
 
 /**
  * Jeder Thread kann mit {@link Affinity#getThreadId()} seine native Thread ID feststellen, aber ein
@@ -48,7 +52,7 @@ public class AffinityThread extends Thread {
 		if ( cpuId < 0) {
 			return "";
 		}
-		CpuLayout layout = AffinityLock.cpuLayout();
+		CpuLayout layout = AffinityManager.getInstance().getLayout();
 		int	coreId = layout.coreId( cpuId);
 		int	socketId = layout.socketId( cpuId);
 
@@ -84,11 +88,11 @@ public class AffinityThread extends Thread {
 
 
 
-	public AffinityThread( Runnable target, String name, int calcGroupId) {
+	public AffinityThread(Runnable target, String name, int calcGroupId) {
 		super( createBindingRunnable( calcGroupId, target), name);
 	}
 
-	public AffinityThread( Runnable target, String name, LayoutEntity bindTo) {
+	public AffinityThread(Runnable target, String name, LayoutEntity bindTo) {
 		super( createBindingRunnable( bindTo, target), name);
 	}
 
@@ -113,7 +117,7 @@ public class AffinityThread extends Thread {
 				bindTo.bind();
 				Thread current = Thread.currentThread();
 				if ( current instanceof AffinityThread) {
-					AffinityThread at = (AffinityThread) current;
+					AffinityThread at = ( AffinityThread) current;
 //					BenchLogger.sysinfo( "bound " + Thread.currentThread().getName() + " to " + bindTo.getLocation());
 					at.skipCounterMax = 1000;	// frage die Position bei gebundenden Threads sehr selten ab
 				}
@@ -125,42 +129,42 @@ public class AffinityThread extends Thread {
 
 
 
-	public AffinityThread( Runnable target) {
+	public AffinityThread(Runnable target) {
 		super( target);
 		// TODO Auto-generated constructor stub
 	}
 
 
 
-	public AffinityThread( String name) {
+	public AffinityThread(String name) {
 		super( name);
 		// TODO Auto-generated constructor stub
 	}
 
 
 
-	public AffinityThread( ThreadGroup group, Runnable target, String name, long stackSize) {
+	public AffinityThread(ThreadGroup group, Runnable target, String name, long stackSize) {
 		super( group, target, name, stackSize);
 		// TODO Auto-generated constructor stub
 	}
 
 
 
-	public AffinityThread( ThreadGroup group, Runnable target, String name) {
+	public AffinityThread(ThreadGroup group, Runnable target, String name) {
 		super( group, target, name);
 		// TODO Auto-generated constructor stub
 	}
 
 
 
-	public AffinityThread( ThreadGroup group, Runnable target) {
+	public AffinityThread(ThreadGroup group, Runnable target) {
 		super( group, target);
 		// TODO Auto-generated constructor stub
 	}
 
 
 
-	public AffinityThread( ThreadGroup group, String name) {
+	public AffinityThread(ThreadGroup group, String name) {
 		super( group, name);
 		// TODO Auto-generated constructor stub
 	}
@@ -173,7 +177,7 @@ public class AffinityThread extends Thread {
 	public static void recordCpuId() {
 		Thread current = Thread.currentThread();
 		if ( current instanceof AffinityThread) {
-			AffinityThread at = (AffinityThread) current;
+			AffinityThread at = ( AffinityThread) current;
 			recordCpuId( at.skipCounterMax);
 		}
 	}
@@ -184,7 +188,7 @@ public class AffinityThread extends Thread {
 	public static void recordCpuId( int skipMax) {
 		Thread current = Thread.currentThread();
 		if ( current instanceof AffinityThread) {
-			AffinityThread at = (AffinityThread) current;
+			AffinityThread at = ( AffinityThread) current;
 			if ( ++at.skipCounter >= skipMax) {
 				at.skipCounter = 0;
 				try {
@@ -224,14 +228,25 @@ public class AffinityThread extends Thread {
 		return getLocation( cpuId);
 	}
 
-	public static int getNumSockets() {
+	public static int getFromDefaultLayout( ToIntFunction<CpuLayout> getter, int defaultValue) {
 		IAffinity aff = Affinity.getAffinityImpl();
 		if (aff instanceof IDefaultLayoutAffinity) {
 			IDefaultLayoutAffinity idl = (IDefaultLayoutAffinity) aff;
-			CpuLayout	layout = idl.getDefaultLayout();
-			return layout.sockets();
+			CpuLayout layout = idl.getDefaultLayout();
+			return getter.applyAsInt( layout);
 		}
-		return 1;
+		return defaultValue;
+	}
+
+	public static int getNumSockets() {
+		return getFromDefaultLayout( l -> l.sockets(), 1);
+//		IAffinity aff = Affinity.getAffinityImpl();
+//		if (aff instanceof IDefaultLayoutAffinity) {
+//			IDefaultLayoutAffinity idl = (IDefaultLayoutAffinity) aff;
+//			CpuLayout layout = idl.getDefaultLayout();
+//			return layout.sockets();
+//		}
+//		return 1;
 	}
 
 	public static Socket getOtherSocket( Socket socket) {
@@ -246,16 +261,18 @@ public class AffinityThread extends Thread {
 	}
 
 	public static int getCoresPerSocket() {
-		return 	AffinityLock.cpuLayout().coresPerSocket();
+		return getFromDefaultLayout( l -> l.coresPerSocket(), 1);
+//		return 	AffinityLock.cpuLayout().coresPerSocket();
 	}
 
 	public static int getThreadsPerCore() {
-		return 	AffinityLock.cpuLayout().threadsPerCore();
+		return getFromDefaultLayout( l -> l.threadsPerCore(), 1);
+//		return 	AffinityLock.cpuLayout().threadsPerCore();
 	}
 
 	public static int getThreadsPerSocket() {
-		final CpuLayout cpuLayout = AffinityLock.cpuLayout();
-		return 	cpuLayout.threadsPerCore() * cpuLayout.coresPerSocket();
+		return getCoresPerSocket() * getThreadsPerCore();
+//		return 	cpuLayout.threadsPerCore() * cpuLayout.coresPerSocket();
 	}
 
 	public static int getNumThreadsOnNode( NumaNode node) {

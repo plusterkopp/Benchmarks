@@ -2,9 +2,11 @@ package de.icubic.mm.server.tests.performance.workerqueue;
 
 import de.icubic.mm.bench.base.*;
 import de.icubic.mm.server.utils.*;
-import net.openhft.affinity.*;
-import net.openhft.affinity.impl.*;
-import net.openhft.affinity.impl.LayoutEntities.*;
+import de.pkmd.affinity.Affinity;
+import de.pkmd.affinity.CpuLayout;
+import de.pkmd.affinity.IAffinity;
+import de.pkmd.affinity.IDefaultLayoutAffinity;
+import de.pkmd.affinity.impl.LayoutEntities.Socket;
 
 import java.io.*;
 import java.text.*;
@@ -169,7 +171,7 @@ public class MainClassSize {
 					}
 				}
 			};
-			Socket  socket = null;
+			Socket socket = null;
 			if ( nThreads <= AffinityThread.getThreadsPerSocket()) {
 				if ( useOtherNode && AffinityThread.getNumSockets() > 1) {
 					socket = AffinityThread.getOtherSocket( socket);
