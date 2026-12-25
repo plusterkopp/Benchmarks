@@ -20,7 +20,8 @@ import java.util.zip.CRC32;
  * <p>
  * Werkzeuge: 7zz (LZMA2, PPMd, BZip2), xz, zstd. Phasen:
  * <ol>
- * <li>baseline: alle Presets mit max. Threads, dazu Thread-Sweeps auf zwei Leveln</li>
+ * <li>baseline: alle Presets mit max. Threads, dazu Thread-Sweeps auf zwei Leveln und bekannte gute Kombinationen
+ *     aus CompressBench als Startpunkte der Suche (Phase "seed")</li>
  * <li>sweep: um einen Anker je Familie jeden Parameter einzeln über alle Werte variieren (Sensitivität)</li>
  * <li>search: Pareto-Front (Zeit vs. Größe) je Familie bestimmen, Nachbarn der Frontpunkte messen (best first,
  *     erfolgversprechende Schritte zuerst), bis keine Kandidaten mehr übrig sind oder das Budget aufgebraucht ist.
@@ -29,7 +30,7 @@ import java.util.zip.CRC32;
  * Aufruf: {@code CompressBench2 [--methods=LZMA2,PPMD,BZIP2,XZ,ZSTD] [--phases=baseline,sweep,search]
  * [--budget=Minuten] [--repeat=N] [--tmp=DIR] [--objective=wall|cpu] [--threads=1,4,16] [--no-test] [--no-prune]
  * [--dry-run] [--no-compare] [--rerun=disturbed,front,XZ,...] [--ignore-version=zstd,xz,7zz] [--tol=Zeit%[,Größe%]] [Dateien/Verzeichnisse...]},
- * nur Vergleich: {@code CompressBench2 --compare}
+ * nur Vergleich: {@code CompressBench2 --compare}. --dry-run zeigt, was nach Abzug der vorhandenen CSVs noch zu messen wäre.
  * <br>
  * Ohne Dateien: alle *.log im aktuellen Verzeichnis. 7z bekommt die Einzeldateien (solid), xz und zstd ein
  * einmalig erzeugtes, unkomprimiertes tar derselben Dateien. Ergebnisse werden pro Lauf an
@@ -64,6 +65,10 @@ public class CompressBench2 {
 	private static final int PRUNE_MIN_TRIES = 20;
 	private static final double PRUNE_HIT_RATE = 0.04;
 	private static final String LEVEL = "level", THREADS = "threads";
+	/** Schrittart: Sprung einer Speichergröße zum größten Wert, z.B. "d++" */
+	private static final String JUMP = "++";
+	/** Phase der bekannten guten Kombinationen */
+	private static final String SEED = "seed";
 	/** gestört: andere Prozesse brauchten mehr als diesen Anteil der Maschine (%) ... */
 	private static final double DISTURBED_OTHER_PCT = 10;
 	/** ... oder es wurde mehr als so viel eingelagert (MB) */
@@ -131,40 +136,53 @@ public class CompressBench2 {
 		final boolean categorical;
 		/** Werte sind Zweierexponenten, Kandidaten über der Eingabegröße fallen weg */
 		final boolean log2;
+		/**
+		 * Speichergröße (Wörterbuch, Block, Fenster): die Suche springt zusätzlich direkt zum größten Wert. Die Wirkung ist
+		 * nicht monoton: bei LZMA2 mit fb=273 ist d=128m schlechter als 64m, 1g aber besser als beide. Mit Einzelschritten
+		 * endet die Suche vor der Delle.
+		 */
+		final boolean jump;
 
-		private Dim(String name, int[] values, String[] labels, boolean categorical, boolean log2) {
+		private Dim(String name, int[] values, String[] labels, boolean categorical, boolean log2, boolean jump) {
 			this.name = name;
 			this.values = values;
 			this.labels = labels;
 			this.categorical = categorical;
 			this.log2 = log2;
+			this.jump = jump;
 		}
 
 		static Dim num( String name, int... values) {
-			return new Dim( name, values, null, false, false);
+			return new Dim( name, values, null, false, false, false);
 		}
 		/** Zweierexponent, Anzeige als Zahl (zstd wlog) */
 		static Dim log2( String name, int min, int max) {
-			return new Dim( name, IntStream.rangeClosed( min, max).toArray(), null, false, true);
+			return new Dim( name, IntStream.rangeClosed( min, max).toArray(), null, false, true, true);
 		}
 		/** Zweierexponent, Anzeige als 64m usw. (7z-Syntax) */
 		static Dim size( String name, int min, int max) {
 			int[] v = IntStream.rangeClosed( min, max).toArray();
-			return new Dim( name, v, IntStream.of( v).mapToObj( CompressBench2::sizeLabel).toArray( String[]::new), false, true);
+			return new Dim( name, v, IntStream.of( v).mapToObj( CompressBench2::sizeLabel).toArray( String[]::new), false, true, true);
 		}
 		static Dim cat( String name, String... labels) {
-			return new Dim( name, IntStream.range( 0, labels.length).toArray(), labels, true, false);
+			return new Dim( name, IntStream.range( 0, labels.length).toArray(), labels, true, false, false);
 		}
 		/** geordnet mit Namen, Werte ab first */
 		static Dim ordered( String name, int first, String... labels) {
-			return new Dim( name, IntStream.range( first, first + labels.length).toArray(), labels, false, false);
+			return new Dim( name, IntStream.range( first, first + labels.length).toArray(), labels, false, false, false);
 		}
 		Dim labeled( IntFunction<String> f) {
-			return new Dim( name, values, IntStream.of( values).mapToObj( f).toArray( String[]::new), categorical, log2);
+			return new Dim( name, values, IntStream.of( values).mapToObj( f).toArray( String[]::new), categorical, log2, jump);
+		}
+		Dim jumping() {
+			return new Dim( name, values, labels, categorical, log2, true);
 		}
 
 		int[] candidates() {
 			return log2 ? IntStream.of( values).filter( v -> v <= inputExpCap).toArray() : values;
+		}
+		int largest() {
+			return IntStream.of( candidates()).max().orElse( values[ 0]);
 		}
 		String format( int v) {
 			if ( labels != null) {
@@ -339,6 +357,14 @@ public class CompressBench2 {
 			@Override int[] threadSweepLevels() { return new int[] { 5, 9}; }
 			@Override int anchorLevel() { return 9; }
 
+			/** aus CompressBench: größtes Wörterbuch mit fb, dazu mc (dort 19, 38, 76; 2432 brachte noch 0.3% für die 7-fache Zeit) */
+			@Override
+			List<Config> seeds() {
+				Config big = anchor().with( "d", dim( "d").largest());
+				Config fb273 = big.with( "fb", 273);
+				return Arrays.asList( big.with( "fb", 128), fb273, fb273.with( "mc", 64), fb273.with( "mc", 32), fb273.with( "mc", 16));
+			}
+
 			/** LzmaEnc.c LzmaEncProps_Normalize, Lzma2Enc.c Lzma2EncProps_Normalize */
 			@Override
 			int def( Config c, String dim) {
@@ -455,7 +481,7 @@ public class CompressBench2 {
 						Dim.num( "pb", 0, 1, 2, 3, 4),
 						// Blockgröße in MiB für Multithreading, Default 3 * dict
 						Dim.num( "bs", 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024)
-								.labeled( v -> v + "m"));
+								.labeled( v -> v + "m").jumping());
 			}
 			@Override int[] levels() { return range( 0, 9); }
 			@Override int[] baselineLevels() { return range( 0, 9); }
@@ -618,6 +644,10 @@ public class CompressBench2 {
 		abstract int[] threadSweepLevels();
 		/** Ausgangspunkt für den Parameter-Sweep */
 		abstract int anchorLevel();
+		/** bekannte gute Kombinationen als Startpunkte der Suche; einzelne Parameter um den Anker misst schon der Sweep */
+		List<Config> seeds() {
+			return Collections.emptyList();
+		}
 		/** Default eines Parameters für Level und übrige Parameter von c */
 		abstract int def( Config c, String dim);
 		abstract List<String> compressArgs( Config c, File archive, Inputs in);
@@ -965,10 +995,10 @@ public class CompressBench2 {
 		machine.label = machine.get( "host");
 		writeMachine( machine, new PrintWriter( System.out, true));
 
+		resume( loadRuns());
 		if ( !dryRun) {
 			prepareStream( in);
 			warmCache( in);
-			resume( loadRuns());
 			outName = buildOutName();
 			writeTo( outName, out -> {
 				out.println( RunData.MAGIC);
@@ -998,7 +1028,8 @@ public class CompressBench2 {
 					}
 				}
 			}
-			inBudget = runAll( list, "baseline", in);
+			inBudget = runAll( list, "baseline", in)
+					&& runAll( families.stream().flatMap( f -> f.seeds().stream()).collect( Collectors.toList()), SEED, in);
 		}
 		if ( inBudget && phases.contains( "sweep")) {
 			for ( Family f : families) {
@@ -1018,7 +1049,7 @@ public class CompressBench2 {
 				}
 			}
 		}
-		if ( inBudget && phases.contains( "search") && !dryRun) {
+		if ( inBudget && phases.contains( "search")) {
 			search( in);
 		}
 		if ( in.stream != null && !in.files.contains( in.stream)) {
@@ -1035,20 +1066,21 @@ public class CompressBench2 {
 
 	/**
 	 * Best-First-Nachbarschaftssuche ohne Runden: jeder neue Punkt der Pareto-Front einer Familie wird sofort expandiert
-	 * (Level ±1, Threads ±1 Stufe, jeder Parameter ±1 Stufe bzw. alle Alternativen bei kategorischen), nicht erst, wenn
-	 * alle Nachbarn der vorigen Front gemessen sind. Die Familien kommen reihum dran, so verteilt sich das Budget
-	 * gleichmäßig. Reihenfolge innerhalb einer Familie:
+	 * (Level ±1, Threads ±1 Stufe, jeder Parameter ±1 Stufe bzw. alle Alternativen bei kategorischen, Speichergrößen
+	 * zusätzlich direkt der größte Wert), nicht erst, wenn alle Nachbarn der vorigen Front gemessen sind. Die Familien
+	 * kommen reihum dran, so verteilt sich das Budget gleichmäßig. Reihenfolge innerhalb einer Familie:
 	 * <ol>
 	 * <li>Momentum: derselbe Schritt, mit dem der Frontpunkt gefunden wurde, eine Stufe weiter</li>
 	 * <li>bisherige Trefferquote der Schrittart (Treffer = neuer Frontpunkt)</li>
-	 * <li>Einreihungsfolge</li>
+	 * <li>Einreihungsfolge, Sprünge zum größten Wert von den langsamsten Frontpunkten aus zuerst</li>
 	 * </ol>
 	 * Ohne --no-prune entfallen außerdem
 	 * <ul>
 	 * <li>Nachbarn, deren Ausgangspunkt bis zur Messung deutlich geschlagen wurde (PARENT_TIME_MARGIN und
 	 *     PARENT_SIZE_MARGIN): mit Runden ging fast die Hälfte der Suchzeit in solche Nachbarn</li>
 	 * <li>Schrittarten mit weniger als PRUNE_HIT_RATE Treffern nach PRUNE_MIN_TRIES Versuchen, z.B. weniger Threads
-	 *     bei Wandzeit als Ziel. Die Statistik wird aus den übernommenen Ergebnissen früherer Läufe nachgespielt.</li>
+	 *     bei Wandzeit als Ziel. Die Statistik wird aus den übernommenen Ergebnissen früherer Läufe nachgespielt.
+	 *     Ausgenommen ist der Schritt zurück nach einem Sprung.</li>
 	 * </ul>
 	 * Ende, wenn keine Familie mehr Kandidaten hat.
 	 */
@@ -1065,6 +1097,7 @@ public class CompressBench2 {
 		final String type;
 		/** Schritte seit der Front bei Suchbeginn, als Phase "search" + generation mitgeschrieben */
 		final int generation;
+		/** Rang unter Schritten gleicher Trefferquote, kleinster zuerst */
 		final long seq;
 
 		Step( Config config, Config parent, String type, int generation, long seq) {
@@ -1110,6 +1143,14 @@ public class CompressBench2 {
 				long left = queues.get( f).stream().filter( s -> !pruned( f, s.type)).count();
 				System.out.println( "search " + f + ": " + fronts.get( f).size() + " front points, "
 						+ queues.get( f).size() + " candidates" + ( prune ? ", " + left + " not pruned" : ""));
+			}
+			if ( dryRun) {
+				System.out.println( "dry search: first step only, hits would add more candidates");
+				for ( Family f : families) {
+					for ( Step s = next( f);  s != null;  s = next( f)) {
+						System.out.println( "dry search " + s.type + ": " + s.config + "  from " + s.parent);
+				}   }
+				return;
 			}
 			while ( true) {
 				boolean any = false;
@@ -1199,7 +1240,10 @@ public class CompressBench2 {
 			}
 			for ( Map.Entry<Config, String> n : neighbors( c, flat.get( c.family)).entrySet()) {
 				if ( !byKey.containsKey( n.getKey().key) && c.family.valid( n.getKey())) {
-					queues.get( c.family).add( new Step( n.getKey(), c, n.getValue(), generation + 1, seq++));
+					// Sprünge von den langsamsten Frontpunkten aus zuerst: dort lohnen große Wörterbücher am ehesten. Vom schnellen
+					// Ende her wäre die Schrittart nach PRUNE_MIN_TRIES Fehlversuchen gestrichen, bevor sie dort ankommt.
+					long rank = n.getValue().endsWith( JUMP) ? -byKey.get( c.key).time() : seq++;
+					queues.get( c.family).add( new Step( n.getKey(), c, n.getValue(), generation + 1, rank));
 			}   }
 		}
 
@@ -1219,7 +1263,7 @@ public class CompressBench2 {
 					parentBeaten++;
 					continue;
 				}
-				if ( pruned( f, s.type)) {
+				if ( pruned( f, s.type) && !backAfterJump( s)) {
 					if ( prunedTypes.add( f + " " + s.type)) {
 						System.out.println( "pruning step " + f + " " + s.type + ": " + hitString( f + " " + s.type));
 					}
@@ -1242,6 +1286,18 @@ public class CompressBench2 {
 					return true;
 			}   }
 			return false;
+		}
+
+		/**
+		 * Schritt zurück nach einem Sprung (oder von einem Startpunkt): der Sprung lässt alle Werte dazwischen aus, und die
+		 * Trefferquote von "d-" stammt aus einer anderen Gegend. Wird deshalb nicht ausgelassen.
+		 */
+		boolean backAfterJump( Step s) {
+			Result p = byKey.get( s.parent.key);
+			boolean seed = p != null && p.phase.equals( SEED);
+			String from = arrival.get( s.parent.key);
+			return s.parent.family.dims.stream().anyMatch( d -> d.jump && s.type.equals( d.name + "-")
+					&& ( seed || ( d.name + JUMP).equals( from)));
 		}
 
 		void count( Family f, String type, boolean hit) {
@@ -1286,7 +1342,7 @@ public class CompressBench2 {
 		}
 	}
 
-	/** Nachbarn von c mit ihrer Schrittart, z.B. "level-", "fb+", "mf=bt5" */
+	/** Nachbarn von c mit ihrer Schrittart, z.B. "level-", "fb+", "mf=bt5", "d++" (Sprung zum größten Wert) */
 	private static Map<Config, String> neighbors( Config c, Set<String> skip) {
 		Family f = c.family;
 		Map<Config, String> map = new LinkedHashMap<>();
@@ -1308,6 +1364,9 @@ public class CompressBench2 {
 				if ( v != cur) {
 					map.putIfAbsent( c.with( d.name, v), stepType( d.name, cur, v, d));
 				}
+			}
+			if ( d.jump && d.largest() > cur) {
+				map.putIfAbsent( c.with( d.name, d.largest()), d.name + JUMP);
 			}
 		}
 		return map;
