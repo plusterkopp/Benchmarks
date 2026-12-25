@@ -6,3 +6,6 @@
 /jmh/target/
 /jcstress/target/
 /non-jmh/target/
+# run results belong outside the repository
+/logs/
+/queuebench-*

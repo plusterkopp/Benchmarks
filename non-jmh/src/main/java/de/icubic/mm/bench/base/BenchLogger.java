@@ -80,6 +80,9 @@ public class BenchLogger {
 		PrintStream stream = null;
 		String name = base + suffix;
 		File	f = new File( name);
+		if ( f.getParentFile() != null) {
+			f.getParentFile().mkdirs();
+		}
 		try {
 			int index = 1;
 			while ( f.exists()) {
