@@ -2603,10 +2603,10 @@ public class CompressBench2 {
 				return Integer.MAX_VALUE;
 			}
 		}
-		/** ein späteres Ergebnis derselben Konfiguration (Nachmessung) ersetzt das frühere, außer es ist stärker gestört */
+		/** ein späteres Ergebnis derselben Konfiguration (Nachmessung) ersetzt das frühere, außer es ist stärker gestört oder fehlgeschlagen */
 		void add( Result r) {
 			Result old = byKey.get( r.config.key);
-			if ( old != null && old.ok() && r.ok() && r.disturbed() && r.slowdown() > old.slowdown()) {
+			if ( old != null && old.ok() && ( !r.ok() || r.disturbed() && r.slowdown() > old.slowdown())) {
 				return;
 			}
 			byKey.put( r.config.key, r);
@@ -2998,8 +2998,15 @@ public class CompressBench2 {
 	/**
 	 * Ergebnisse derselben Maschine und desselben Korpus übernehmen: werden nicht wiederholt und fließen in die Suche ein.
 	 * Die Werkzeugversion zählt je Familie: ein neues zstd macht nur die zstd-Ergebnisse unbrauchbar, nicht die von 7zz und xz.
+	 * Läufe mit verschiedenen Versionen sind getrennte RunData; welches Ergebnis einer Konfiguration zählt, wird über alle
+	 * hinweg entschieden, sonst zählte ohne --rerun eine gestörte Messung mit altem zstd weiter, obwohl sie nachgemessen ist,
+	 * und mit --rerun=disturbed würde sie noch als Wiederholung angekündigt.
 	 */
 	private static void resume( List<RunData> runs) {
+		List<RunData> sameMachine = new ArrayList<>();
+		RunData best = new RunData();
+		runs = new ArrayList<>( runs);
+		runs.sort( Comparator.comparing( d -> d.groupKey().equals( machine.groupKey())));	// die jetzigen Versionen zuletzt, sie gehen vor
 		for ( RunData d : runs) {
 			if ( !d.hardwareKey().equals( machine.hardwareKey()) || !d.corpus().equals( machine.corpus())) {
 				continue;
@@ -3020,21 +3027,25 @@ public class CompressBench2 {
 					System.out.println( "not reusing " + what + " (--ignore-version=" + f.tool + " to reuse)");
 				}
 			}
-			Set<String> front = new HashSet<>();
-			if ( rerun.contains( "front")) {
-				for ( Family f : usable) {
-					d.results.stream().filter( r -> r.config.family == f).collect( Collectors.collectingAndThen(
-							Collectors.toList(), CompressBench2::paretoFront)).forEach( r -> front.add( r.config.key));
-			}   }
-			// dieselbe wirksame Einstellung unter einem anderen -mx ungestört gemessen oder schon vorgemerkt: nicht nochmal messen
-			Set<String> covered = new HashSet<>();
-			if ( rerun.contains( "disturbed")) {
-				d.results.stream().filter( r -> r.ok() && !r.disturbed())
-						.forEach( r -> covered.add( r.config.setting()));
-			}
+			sameMachine.add( d);
+			d.results.stream().filter( r -> usable.contains( r.config.family)).forEach( best::add);
+		}
+		Set<String> front = new HashSet<>();
+		if ( rerun.contains( "front")) {
+			for ( Family f : families) {
+				best.results.stream().filter( r -> r.config.family == f).collect( Collectors.collectingAndThen(
+						Collectors.toList(), CompressBench2::paretoFront)).forEach( r -> front.add( r.config.key));
+		}   }
+		// dieselbe wirksame Einstellung unter einem anderen -mx ungestört gemessen oder schon vorgemerkt: nicht nochmal messen
+		Set<String> covered = new HashSet<>();
+		if ( rerun.contains( "disturbed")) {
+			best.results.stream().filter( r -> r.ok() && !r.disturbed())
+					.forEach( r -> covered.add( r.config.setting()));
+		}
+		for ( RunData d : sameMachine) {
 			int count = 0;
 			for ( Result r : d.results) {
-				if ( !usable.contains( r.config.family) || byKey.containsKey( r.config.key)) {
+				if ( best.byKey.get( r.config.key) != r) {
 					continue;
 				}
 				boolean again = rerun.contains( r.config.family.name())
