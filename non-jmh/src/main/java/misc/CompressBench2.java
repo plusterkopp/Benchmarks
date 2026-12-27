@@ -10,8 +10,9 @@ import java.nio.file.*;
 import java.text.*;
 import java.util.*;
 import java.util.function.*;
+import java.util.regex.*;
 import java.util.stream.*;
-import java.util.zip.CRC32;
+import java.util.zip.*;
 
 /**
  *
@@ -27,10 +28,18 @@ import java.util.zip.CRC32;
  *     erfolgversprechende Schritte zuerst), bis keine Kandidaten mehr übrig sind oder das Budget aufgebraucht ist.
  *     --no-prune misst auch Nachbarn geschlagener Frontpunkte und Schrittarten, die bisher fast nie getroffen haben.</li>
  * </ol>
+ * Für weitere Maschinen gibt es statt der wochenlangen Suche den Schätzmodus (--estimate, --within, siehe Estimate): er
+ * nutzt die Ergebnisse der anderen Maschinen und misst nur, was hier noch gewinnen könnte. Mitnehmen: das jar, die
+ * neueste compressBench2-library-*.zip (alle bisherigen Ergebnisse, geschrieben mit --export und nach jedem
+ * Schätzlauf) und den Korpus. Die neue Bibliothek danach zurückkopieren, so sammeln sich die Ergebnisse. Unter
+ * Windows genügt 7-Zip (gleiche Version wie in der Bibliothek!), Verfahren ohne installiertes Werkzeug entfallen.
+ * <p>
  * Aufruf: {@code CompressBench2 [--methods=LZMA2,PPMD,BZIP2,XZ,ZSTD] [--phases=baseline,sweep,search]
  * [--budget=Minuten] [--repeat=N] [--tmp=DIR] [--objective=wall|cpu] [--threads=1,4,16] [--no-test] [--no-prune]
- * [--dry-run] [--no-compare] [--rerun=disturbed,front,XZ,...] [--ignore-version=zstd,xz,7zz] [--tol=Zeit%[,Größe%]] [Dateien/Verzeichnisse...]},
- * nur Vergleich: {@code CompressBench2 --compare}. --dry-run zeigt, was nach Abzug der vorhandenen CSVs noch zu messen wäre.
+ * [--dry-run] [--no-compare]
+ * [--estimate] [--within=1,5,10] [--rerun=disturbed,front,XZ,...] [--ignore-version=zstd,xz,7zz] [--tol=Zeit%[,Größe%]] [Dateien/Verzeichnisse...]},
+ * nur Vergleich: {@code CompressBench2 --compare}, nur Bibliothek schreiben: {@code --export}, Schätzmodus an einer
+ * bekannten Maschine ausprobieren, ohne zu messen: {@code --simulate=HOST [--within=1,5,10] [--methods=...]}. --dry-run zeigt, was nach Abzug der vorhandenen CSVs noch zu messen wäre.
  * <br>
  * Ohne Dateien: alle *.log im aktuellen Verzeichnis. 7z bekommt die Einzeldateien (solid), xz und zstd ein
  * einmalig erzeugtes, unkomprimiertes tar derselben Dateien. Ergebnisse werden pro Lauf an
@@ -41,7 +50,8 @@ import java.util.zip.CRC32;
  * Temporäre Dateien (tar, Archive) liegen standardmäßig in compressBench2-tmp im aktuellen Verzeichnis, nicht in
  * einem RAM-Dateisystem (/tmp ist oft tmpfs: das tar konkurriert dort mit den Kompressoren um RAM und wird ausgelagert).
  * Je Lauf werden Störgrößen mitgeschrieben (Major Faults, unfreiwillige Kontextwechsel, CPU-Zeit anderer Prozesse,
- * Swap-In); gestörte Läufe werden markiert und lassen sich mit --rerun=disturbed nachmessen.
+ * Swap-In); Läufe, die dadurch geschätzt mehr als 10% langsamer waren, werden markiert und lassen sich mit
+ * --rerun=disturbed nachmessen.
  *
  * @author rhelbing
  *
@@ -55,6 +65,9 @@ public class CompressBench2 {
 	private static final String CSV_HEADER = String.join( CSV_SEP, "Family", "Level", "Threads", "Params", "Phase",
 			"InputBytes", "Size", "Ratio", "WallMs", "UserMs", "SysMs", "MaxRssMB", "TestWallMs", "TestRssMB",
 			"Status", "Command", "MajFaults", "InvCtxSw", "OtherCpuMs", "OtherPct", "SwapInMB", "Step");
+	private static final int CSV_COMMAND = Arrays.asList( CSV_HEADER.split( CSV_SEP)).indexOf( "Command");
+	/** Ergebnisse aller Maschinen in einer Datei, geschrieben mit --export */
+	private static final String LIBRARY = COMPRESS_BENCH + "library-";
 	/** Größenunterschied, ab dem ein Parameter im Sweep als wirksam gilt */
 	private static final double SIZE_TOL = 0.001;
 	/** Zeitunterschied, ab dem ein Parameter im Sweep als wirksam gilt (Messrauschen) */
@@ -69,10 +82,14 @@ public class CompressBench2 {
 	private static final String JUMP = "++";
 	/** Phase der bekannten guten Kombinationen */
 	private static final String SEED = "seed";
-	/** gestört: andere Prozesse brauchten mehr als diesen Anteil der Maschine (%) ... */
-	private static final double DISTURBED_OTHER_PCT = 10;
-	/** ... oder es wurde mehr als so viel eingelagert (MB) */
-	private static final long DISTURBED_SWAP_MB = 100;
+	/** Bericht: schnellste Einstellung, die höchstens so viel größer ist als das kleinste Ergebnis */
+	private static final double[] FASTEST_WITHIN = { 0.01, 0.05, 0.10};
+	/** Phase der Messungen im Schätzmodus */
+	private static final String ESTIMATE = "estimate";
+	/** gestört: der Lauf war geschätzt um mehr als so viel langsamer (%), siehe Result.slowdown() */
+	private static final double DISTURBED_PCT = 10;
+	/** so viel langsamer (%) je MB/s Swap-In; die Menge allein sagt nichts: 3 GB in einem langen Lauf kosten nichts Messbares */
+	private static final double SWAP_COST = 0.1;
 
 	private static final int	maxThreads = Runtime.getRuntime().availableProcessors();
 
@@ -95,6 +112,11 @@ public class CompressBench2 {
 	private static boolean dryRun = false;
 	private static boolean compareOnly = false;
 	private static boolean compareAfter = true;
+	private static boolean exportOnly = false;
+	/** Schätzmodus: nur Einstellungen, die höchstens so viel größer sind als das kleinste Ergebnis, leer = ganze Front */
+	private static double[] within = new double[ 0];
+	/** Schätzmodus an einer bekannten Maschine ausprobieren, ohne zu messen */
+	private static String simulate;
 	private static String[] mainArgs = new String[ 0];
 	/** was aus früheren Läufen neu gemessen werden soll: disturbed, front, Familiennamen */
 	private static Set<String> rerun = new HashSet<>();
@@ -105,7 +127,7 @@ public class CompressBench2 {
 	/** Konfiguration → Schrittart für die nächste Messung, landet im CSV: ein Neustart zählt dieselben Schritte wie der Lauf */
 	private static final Map<String, String> pendingSteps = new HashMap<>();
 	private static final List<Config> rerunConfigs = new ArrayList<>();
-	private static List<Integer> threadsList = defaultThreads();
+	private static List<Integer> threadsList = defaultThreads( maxThreads);
 
 	/** GNU time für CPU-Zeit und max. RSS, null wenn nicht vorhanden */
 	private static String timeCmd;
@@ -115,6 +137,8 @@ public class CompressBench2 {
 	// Zustand
 	private static final List<Result> results = new ArrayList<>();
 	private static final Map<String, Result> byKey = new HashMap<>();
+	/** Config.setting() aller Ergebnisse in byKey */
+	private static final Set<String> knownSettings = new HashSet<>();
 	private static String outName;
 	/** Zusammenfassung der Suche für den Bericht */
 	private static final List<String> searchNotes = new ArrayList<>();
@@ -137,9 +161,8 @@ public class CompressBench2 {
 		/** Werte sind Zweierexponenten, Kandidaten über der Eingabegröße fallen weg */
 		final boolean log2;
 		/**
-		 * Speichergröße (Wörterbuch, Block, Fenster): die Suche springt zusätzlich direkt zum größten Wert. Die Wirkung ist
-		 * nicht monoton: bei LZMA2 mit fb=273 ist d=128m schlechter als 64m, 1g aber besser als beide. Mit Einzelschritten
-		 * endet die Suche vor der Delle.
+		 * Speichergröße (Wörterbuch, Block, Fenster): die Suche springt zusätzlich direkt zum größten Wert. Bei großen
+		 * Eingaben liegt das Optimum oft dort, und ein Einzelschritt nach dem anderen kostet je einen Lauf.
 		 */
 		final boolean jump;
 
@@ -184,6 +207,11 @@ public class CompressBench2 {
 		int largest() {
 			return IntStream.of( candidates()).max().orElse( values[ 0]);
 		}
+		/** Wert für das Zeitmodell: Zweierexponenten und große Zahlen logarithmisch, ein üblicher Schritt ist etwa 0.3 */
+		double scaled( int v) {
+			return log2 || name.endsWith( "log") ? v / 4.0
+					: values[ values.length - 1] > 10 ? Math.log( Math.max( v, 1)) / Math.log( 8) : v / 3.0;
+		}
 		String format( int v) {
 			if ( labels != null) {
 				for ( int i = 0;  i < values.length;  i++) {
@@ -222,6 +250,7 @@ public class CompressBench2 {
 		/** nur Abweichungen vom Default des Levels */
 		final TreeMap<String, Integer> params;
 		final String key;
+		private String effKey;
 
 		Config(Family family, int level, int threads, Map<String, Integer> params) {
 			this.family = family;
@@ -269,6 +298,26 @@ public class CompressBench2 {
 				}
 			}
 			return p.equals( params) ? this : new Config( family, level, threads, p);
+		}
+
+		/**
+		 * alle wirksamen Werte ohne Threads: -mx8 und -mx9 mit sonst gleichen Parametern sind dieselbe Einstellung. Geprüft an
+		 * 3720 unter mehreren Leveln gemessenen Einstellungen: immer dieselbe Größe, die Zeiten gleich bis auf das Messrauschen.
+		 */
+		String effKey() {
+			if ( effKey == null) {
+				StringBuilder sb = new StringBuilder( family.name());
+				for ( Dim d : family.dims) {
+					if ( !d.name.equals( "e")) {	// xz -e setzt nur Defaults der anderen
+						sb.append( ' ').append( eff( d.name));
+				}   }
+				effKey = sb.toString();
+			}
+			return effKey;
+		}
+		/** was gemessen wird, unabhängig vom Level, unter dem es angegeben ist */
+		String setting() {
+			return effKey() + " t" + threads;
 		}
 
 		String paramString() {
@@ -365,12 +414,17 @@ public class CompressBench2 {
 				return Arrays.asList( big.with( "fb", 128), fb273, fb273.with( "mc", 64), fb273.with( "mc", 32), fb273.with( "mc", 16));
 			}
 
-			/** LzmaEnc.c LzmaEncProps_Normalize, Lzma2Enc.c Lzma2EncProps_Normalize */
+			/**
+			 * LzmaEnc.c LzmaEncProps_Normalize, Lzma2Enc.c Lzma2EncProps_Normalize. Wörterbuch wie 7-Zip 25 (64 Bit):
+			 * 16m ab Level 4, dann je Level doppelt bis 256m ab Level 8 (geprüft mit 7zz l -slt). Ältere Versionen nehmen
+			 * weniger, z.B. 64m bei Level 9. Ein falscher Wert verfälscht keine Messung, aber die Nachbarn: "d+" ab Level 9
+			 * wäre sonst 128m statt 512m.
+			 */
 			@Override
 			int def( Config c, String dim) {
 				int level = c.level;
 				switch ( dim) {
-					case "d":  return level <= 3 ? level * 2 + 16 : level <= 6 ? level + 19 : level == 7 ? 25 : 26;
+					case "d":  return level <= 4 ? level * 2 + 16 : Math.min( level, 8) + 20;
 					case "a":  return level < 5 ? 0 : 1;
 					case "fb": return level < 7 ? 32 : 64;
 					case "mf": return c.eff( "a") == 0 ? MF7_HC5 : MF7_BT4;
@@ -387,6 +441,11 @@ public class CompressBench2 {
 			}
 			private boolean isBt( Config c) {
 				return c.eff( "mf") >= 2;
+			}
+			/** bt-Matchfinder belegen zwei Threads je Block */
+			@Override
+			double parallel( Config c, int threads, long inputBytes) {
+				return blocks( isBt( c) ? threads / 2.0 : threads, inputBytes, c.eff( "c"));
 			}
 			@Override
 			boolean valid( Config c) {
@@ -529,6 +588,10 @@ public class CompressBench2 {
 				return !d.name.equals( "bs") || c.threads > 1;
 			}
 			@Override
+			double parallel( Config c, int threads, long inputBytes) {
+				return Math.max( 1, Math.min( threads, Math.ceil( (double) inputBytes / ( (long) c.eff( "bs") << 20))));
+			}
+			@Override
 			boolean okExit( int rc) {
 				return rc == 0 || rc == 2;	// 2 = Warnung
 			}
@@ -599,6 +662,13 @@ public class CompressBench2 {
 				}
 				return ZSTD_CPARAMS[ Math.max( 0, c.level)][ idx];
 			}
+			/** zstdmt_compress.c ZSTDMT_computeTargetJobLog */
+			@Override
+			double parallel( Config c, int threads, long inputBytes) {
+				int job = c.eff( "ldm") == 1 ? Math.max( 21, c.eff( "clog") - ( c.eff( "strat") >= 6 ? 1 : 0) + 3)
+						: Math.max( 20, c.eff( "wlog") + 2);
+				return blocks( threads, inputBytes, Math.min( job, 30));
+			}
 			@Override
 			List<String> compressArgs( Config c, File archive, Inputs in) {
 				List<String> args = new ArrayList<>( Arrays.asList( command(), "-q", "-f", "-T" + c.threads, "--ultra",
@@ -656,6 +726,10 @@ public class CompressBench2 {
 		boolean valid( Config c) {
 			return true;
 		}
+		/** so viele Threads kann c höchstens beschäftigen: begrenzt durch die Anzahl der Blöcke, in die die Eingabe zerfällt */
+		double parallel( Config c, int threads, long inputBytes) {
+			return 1;
+		}
 		/** false: Parameter hat in dieser Konfiguration keine Wirkung, Nachbarn sparen */
 		boolean relevant( Config c, Dim d) {
 			return true;
@@ -675,20 +749,36 @@ public class CompressBench2 {
 		}
 		String command() {
 			if ( commandPath == null) {
-				try {
-					commandPath = findCommand( tool, tool.equals( "7zz") ? "7-Zip" : tool);
-				} catch ( IOException e) {
-					e.printStackTrace();
-				}
-				if ( commandPath == null) {
-					commandPath = tool;
-				}
+				String found = find();
+				commandPath = found != null ? found : tool;
 			}
 			return commandPath;
+		}
+		/** Werkzeug auf dieser Maschine vorhanden? */
+		boolean available() {
+			return find() != null;
+		}
+		private String find() {
+			// Windows: 7z.exe (Installer) oder 7za.exe (eigenständig), 7zz gibt es dort nicht
+			String[] names = tool.equals( "7zz") ? new String[] { "7zz", "7z", "7za"} : new String[] { tool};
+			try {
+				for ( String name : names) {
+					String path = findCommand( name, tool.equals( "7zz") ? "7-Zip" : tool);
+					if ( path != null) {
+						return path;
+				}   }
+			} catch ( IOException e) {
+				e.printStackTrace();
+			}
+			return null;
 		}
 		Config anchor() {
 			return new Config( this, anchorLevel(), maxThreads);
 		}
+	}
+
+	private static double blocks( double threads, long inputBytes, int blockExp) {
+		return Math.max( 1, Math.min( threads, Math.ceil( (double) inputBytes / ( 1L << blockExp))));
 	}
 
 	private static int[] range( int from, int to) {
@@ -702,6 +792,9 @@ public class CompressBench2 {
 		argList.add( archive.getPath());
 		argList.add( "-t7z");
 		argList.add( "-ms=1t");	// solid Blockgröße 1TB
+		if ( isWindows()) {
+			argList.add( "-ssc");	// 7-Zip sortiert nach Namen, unter Windows sonst ohne Groß/Klein: andere Reihenfolge, andere Größe
+		}
 		argList.add( "-bso0");	// kein StdOut
 		argList.add( "-bsp0");	// kein Fortschritt
 		argList.add( "-mx=" + c.level);
@@ -773,6 +866,17 @@ public class CompressBench2 {
 			this.phase = phase;
 			this.inputBytes = inputBytes;
 		}
+		/** dieselbe Messung unter einer anderen Schreibweise derselben Einstellung */
+		Result as( Config c) {
+			Result r = new Result( c, phase, inputBytes);
+			r.size = size;
+			r.comp = comp;
+			r.test = test;
+			r.status = status;
+			r.command = command;
+			r.step = step;
+			return r;
+		}
 		boolean ok() {
 			return status.startsWith( "ok") && size > 0;
 		}
@@ -790,8 +894,20 @@ public class CompressBench2 {
 		double efficiency() {
 			return cpuMS() < 0 || comp.wallMS <= 0 ? -1 : 100.0 * cpuMS() / ( comp.wallMS * config.threads);
 		}
+		/**
+		 * geschätzte Verlangsamung durch andere Prozesse und Swap-In in %. Aus rund 3600 mehrfach gemessenen Läufen auf dago25:
+		 * 10% der Maschine für andere Prozesse kosten 11-14% Laufzeit, 10 MB/s Swap-In 0,6-1,4%.
+		 */
+		double slowdown() {
+			double swapRate = comp.swapInMB > 0 && comp.wallMS > 0 ? comp.swapInMB * 1000.0 / comp.wallMS : 0;
+			return Math.max( 0, comp.otherPct) + SWAP_COST * swapRate;
+		}
 		boolean disturbed() {
-			return comp.otherPct > DISTURBED_OTHER_PCT || comp.swapInMB > DISTURBED_SWAP_MB;
+			return slowdown() > DISTURBED_PCT;
+		}
+		/** Varianz der logarithmierten Zeit im Schätzmodus: wer beim Messen Swap brauchte, sagt weniger über Maschinen mit mehr RAM */
+		double timeVariance() {
+			return disturbed() || comp.swapInMB > 100 ? 0.1 * 0.1 : 0;
 		}
 	}
 
@@ -803,17 +919,31 @@ public class CompressBench2 {
 			full.addAll( Arrays.asList( timeCmd, "-f", "%e %U %S %M %F %c", "-o", timeFile.getPath()));
 		}
 		full.addAll( cmd);
+		// ohne GNU time (Windows): 7-Zip gibt Zeiten und Speicher mit -bt selbst aus, allerdings nur ohne -bso0
+		File btFile = null;
+		if ( timeCmd == null && stdoutTo == null && full.contains( "-bso0")) {
+			full.set( full.indexOf( "-bso0"), "-bt");
+			btFile = stdoutTo = new File( tmpDir, COMPRESS_BENCH + "7z.txt");
+		}
 		ProcessBuilder pb = new ProcessBuilder( full);
 		pb.redirectError( ProcessBuilder.Redirect.INHERIT);
 		pb.redirectOutput( stdoutTo != null ? ProcessBuilder.Redirect.to( stdoutTo) : ProcessBuilder.Redirect.INHERIT);
 		Measure m = new Measure();
 		long busyBefore = systemBusyMS();
+		double loadBefore = busyBefore < 0 ? systemLoad() : 0;	// startet den Messzeitraum
 		long swapBefore = swapInPages();
 		long then = System.nanoTime();
 		Process process = pb.start();
 		m.exit = process.waitFor();
 		m.wallMS = ( System.nanoTime() - then) / 1_000_000;
 		long busyAfter = systemBusyMS();
+		if ( busyBefore < 0 && loadBefore >= 0) {
+			double load = systemLoad();
+			if ( load >= 0) {
+				busyBefore = 0;
+				busyAfter = Math.round( load * m.wallMS * maxThreads);
+			}
+		}
 		long swapAfter = swapInPages();
 		if ( swapBefore >= 0 && swapAfter >= 0) {
 			m.swapInMB = ( swapAfter - swapBefore) * 4096 >> 20;
@@ -836,6 +966,19 @@ public class CompressBench2 {
 			}   }   }
 			timeFile.delete();
 		}
+		if ( btFile != null) {
+			String text = new String( Files.readAllBytes( btFile.toPath()), StandardCharsets.ISO_8859_1);
+			double kernel = number( text, "Kernel\\s+Time\\s*=\\s*([\\d.]+)"), user = number( text, "User\\s+Time\\s*=\\s*([\\d.]+)");
+			double mb = number( text, "Physical\\s+Memory\\s*=\\s*(\\d+)\\s*MB");	// nur Windows
+			if ( kernel >= 0 && user >= 0) {
+				m.userMS = Math.round( user * 1000);
+				m.sysMS = Math.round( kernel * 1000);
+			}
+			if ( mb >= 0) {
+				m.maxRssKB = Math.round( mb * 1024);
+			}
+			btFile.delete();
+		}
 		if ( busyBefore >= 0 && busyAfter >= 0 && m.userMS >= 0 && m.wallMS > 0) {
 			m.otherCpuMS = Math.max( 0, busyAfter - busyBefore - m.userMS - m.sysMS);
 			m.otherPct = 100.0 * m.otherCpuMS / ( m.wallMS * (double) maxThreads);
@@ -856,6 +999,22 @@ public class CompressBench2 {
 		} catch ( Exception e) {
 			return -1;
 		}
+	}
+
+	/** Auslastung der ganzen Maschine (0..1) seit dem vorigen Aufruf, -1 wenn nicht verfügbar: Ersatz für /proc/stat unter Windows */
+	private static double systemLoad() {
+		java.lang.management.OperatingSystemMXBean os = ManagementFactory.getOperatingSystemMXBean();
+		if ( os instanceof com.sun.management.OperatingSystemMXBean) {
+			double load = ( (com.sun.management.OperatingSystemMXBean) os).getSystemCpuLoad();
+			return load >= 0 && load <= 1 ? load : -1;	// auch NaN
+		}
+		return -1;
+	}
+
+	/** erste Gruppe von regex in text als Zahl, -1 wenn nicht gefunden */
+	private static double number( String text, String regex) {
+		Matcher m = Pattern.compile( regex).matcher( text);
+		return m.find() ? Double.parseDouble( m.group( 1)) : -1;
 	}
 
 	/** eingelagerte Seiten seit Boot (Linux /proc/vmstat), -1 wenn nicht verfügbar */
@@ -909,18 +1068,27 @@ public class CompressBench2 {
 		return r;
 	}
 
-	/** misst alle noch unbekannten, gültigen Konfigurationen; false wenn das Budget erschöpft ist */
+	private static void remember( Config c, Result r) {
+		byKey.put( c.key, r);
+		knownSettings.add( c.setting());
+	}
+
+	/**
+	 * misst alle noch unbekannten, gültigen Konfigurationen; false wenn das Budget erschöpft ist. Startpunkte entfallen auch,
+	 * wenn dieselbe Einstellung unter einem anderen Level bekannt ist. Die reinen Level (baseline) und der Sweep um den
+	 * Anker werden trotzdem gemessen: flatDims() und der Vergleich der -mx-Stufen brauchen sie, und es sind nur wenige.
+	 */
 	private static boolean runAll( Collection<Config> configs, String phase, Inputs in) {
 		List<Config> todo = configs.stream()
 				.distinct()
-				.filter( c -> !byKey.containsKey( c.key))
+				.filter( c -> !byKey.containsKey( c.key) && !( phase.equals( SEED) && knownSettings.contains( c.setting())))
 				.filter( c -> c.family.valid( c))
 				.collect( Collectors.toList());
 		for ( Config c : todo) {
 			if ( dryRun) {
 				System.out.println( "dry " + phase + ": " + c + "\n    " +
 						String.join( " ", c.family.compressArgs( c, new File( tmpDir, "x" + c.family.suffix), in)));
-				byKey.put( c.key, null);
+				remember( c, null);
 				continue;
 			}
 			if ( System.currentTimeMillis() > deadline) {
@@ -929,7 +1097,7 @@ public class CompressBench2 {
 			}
 			Result r = runConfig( c, phase, in);
 			results.add( r);
-			byKey.put( c.key, r);
+			remember( c, r);
 			runCount++;
 			writeTo( outName, out -> writeResult( r, out));
 			printResult( r);
@@ -958,6 +1126,14 @@ public class CompressBench2 {
 				compare( null);
 				return;
 			}
+			if ( exportOnly) {
+				exportLibrary();
+				return;
+			}
+			if ( simulate != null) {
+				new Estimate().simulate( simulate);
+				return;
+			}
 			if ( files == null || files.isEmpty()) {
 				System.err.println( "no input files");
 				return;
@@ -972,9 +1148,9 @@ public class CompressBench2 {
 		startMS = System.currentTimeMillis();
 		Inputs in = new Inputs( files);
 		inputExpCap = 64 - Long.numberOfLeadingZeros( in.totalSize - 1);
-		timeCmd = new File( "/usr/bin/time").canExecute() ? "/usr/bin/time" : null;
+		timeCmd = !isWindows() && new File( "/usr/bin/time").canExecute() ? "/usr/bin/time" : null;
 		if ( timeCmd == null) {
-			System.out.println( "GNU time not found: no CPU time and RSS");
+			System.out.println( "GNU time not found: CPU time and memory only for 7-Zip");
 		}
 		if ( !dryRun && !tmpDir.isDirectory() && !tmpDir.mkdirs()) {
 			throw new IOException( "cannot create temp dir " + tmpDir);
@@ -984,6 +1160,14 @@ public class CompressBench2 {
 			System.out.println( "WARNING: temp dir " + tmpDir + " is in RAM (" + tmpFs + "): the input tar ("
 					+ in.totalSize / ( 1 << 20) + " MB) competes with the compressors for memory and may be swapped out."
 					+ " Use --tmp=<dir on disk>.");
+		}
+		for ( Family f : EnumSet.copyOf( families)) {
+			if ( !f.available()) {
+				System.out.println( f + ": " + f.tool + " not found, skipped");
+				families.remove( f);
+		}   }
+		if ( families.isEmpty()) {
+			throw new IOException( "no compressor found");
 		}
 		machine = detectMachine( in);
 		machine.info.put( "tmp", tmpDir.getAbsolutePath() + ( tmpFs != null ? " (" + tmpFs + ")" : ""));
@@ -996,6 +1180,13 @@ public class CompressBench2 {
 		writeMachine( machine, new PrintWriter( System.out, true));
 
 		resume( loadRuns());
+		Estimate estimate = new Estimate();
+		if ( phases.contains( ESTIMATE) && !estimate.prepare( machine, in.totalSize, results)) {
+			System.out.println( "no results of other machines for this corpus (" + machine.corpus() + "): put a " + LIBRARY
+					+ "*.zip or their CSVs into " + System.getProperty( "user.dir") + ". Known there: "
+					+ loadRuns().stream().map( d -> d.get( "host") + " with " + d.corpus()).distinct().collect( Collectors.joining( "; ")));
+			return;
+		}
 		if ( !dryRun) {
 			prepareStream( in);
 			warmCache( in);
@@ -1052,14 +1243,20 @@ public class CompressBench2 {
 		if ( inBudget && phases.contains( "search")) {
 			search( in);
 		}
-		if ( in.stream != null && !in.files.contains( in.stream)) {
-			in.stream.delete();
+		if ( inBudget && phases.contains( ESTIMATE)) {
+			estimate.run( in);
 		}
-		tmpDir.delete();	// nur wenn leer
-		if ( !dryRun) {
+		if ( !dryRun) {	// sonst träfe es das tar eines gleichzeitig laufenden Benchmarks
+			if ( in.stream != null && !in.files.contains( in.stream)) {
+				in.stream.delete();
+			}
+			tmpDir.delete();	// nur wenn leer
 			writeReport( in);
 			if ( compareAfter) {
 				compare( machine.groupKey());
+			}
+			if ( phases.contains( ESTIMATE)) {
+				exportLibrary();
 			}
 		}
 	}
@@ -1074,6 +1271,8 @@ public class CompressBench2 {
 	 * <li>bisherige Trefferquote der Schrittart (Treffer = neuer Frontpunkt)</li>
 	 * <li>Einreihungsfolge, Sprünge zum größten Wert von den langsamsten Frontpunkten aus zuerst</li>
 	 * </ol>
+	 * Eine Einstellung, die unter einem anderen Level schon gemessen ist, wird nicht nochmal gemessen: sind Wörterbuch, fb, mc
+	 * usw. angegeben, ändert das Level oft nichts mehr. Ein Levelschritt geht deshalb gleich zum nächsten Level, das etwas ändert.
 	 * Ohne --no-prune entfallen außerdem
 	 * <ul>
 	 * <li>Nachbarn, deren Ausgangspunkt bis zur Messung deutlich geschlagen wurde (PARENT_TIME_MARGIN und
@@ -1149,6 +1348,7 @@ public class CompressBench2 {
 				for ( Family f : families) {
 					for ( Step s = next( f);  s != null;  s = next( f)) {
 						System.out.println( "dry search " + s.type + ": " + s.config + "  from " + s.parent);
+						knownSettings.add( s.config.setting());
 				}   }
 				return;
 			}
@@ -1194,6 +1394,7 @@ public class CompressBench2 {
 		 */
 		int learn() {
 			int n = 0;
+			Set<String> seen = new HashSet<>();
 			Map<Family, List<Result>> everOnFront = new EnumMap<>( Family.class);
 			for ( Result r : results) {
 				Family f = r.config.family;
@@ -1215,7 +1416,8 @@ public class CompressBench2 {
 				if ( hit) {
 					ever.add( r);
 				}
-				if ( type != null) {
+				// ältere Läufe haben Einstellungen unter mehreren Leveln gemessen: deren Treffer waren nur Messrauschen
+				if ( seen.add( r.config.setting()) && type != null) {
 					count( f, type, hit);
 					n++;
 					if ( hit) {
@@ -1239,7 +1441,7 @@ public class CompressBench2 {
 				return;
 			}
 			for ( Map.Entry<Config, String> n : neighbors( c, flat.get( c.family)).entrySet()) {
-				if ( !byKey.containsKey( n.getKey().key) && c.family.valid( n.getKey())) {
+				if ( !knownSettings.contains( n.getKey().setting()) && c.family.valid( n.getKey())) {
 					// Sprünge von den langsamsten Frontpunkten aus zuerst: dort lohnen große Wörterbücher am ehesten. Vom schnellen
 					// Ende her wäre die Schrittart nach PRUNE_MIN_TRIES Fehlversuchen gestrichen, bevor sie dort ankommt.
 					long rank = n.getValue().endsWith( JUMP) ? -byKey.get( c.key).time() : seq++;
@@ -1256,7 +1458,7 @@ public class CompressBench2 {
 			while ( !q.isEmpty()) {
 				Step s = Collections.min( q, order);
 				q.remove( s);
-				if ( byKey.containsKey( s.config.key)) {
+				if ( knownSettings.contains( s.config.setting())) {
 					continue;	// schon über einen anderen Frontpunkt gemessen
 				}
 				if ( prune && parentBeaten( s.parent)) {
@@ -1342,12 +1544,771 @@ public class CompressBench2 {
 		}
 	}
 
+	// ---------------------------------------------------------------------------------------------------------------
+	// Schätzmodus: Ergebnisse anderer Maschinen übertragen
+
+	/**
+	 * Sucht die besten Einstellungen einer neuen Maschine mit wenigen Messungen, aus den Ergebnissen anderer Maschinen
+	 * mit demselben Korpus (CSVs oder Bibliothek im aktuellen Verzeichnis).
+	 * <ul>
+	 * <li>Die Größe hängt nur von den Einstellungen und der Werkzeugversion ab, wird also übernommen und bei jeder
+	 *     Messung geprüft.</li>
+	 * <li>Die Zeit wird vorhergesagt: Verhältnis neue/bekannte Maschine als Gauß-Prozess über die Parameter, die
+	 *     erreichbare Parallelität (Blöcke, Threads) und das Verhalten auf der bekannten Maschine. Jede Messung
+	 *     verbessert die Vorhersage. Ein fester Faktor je Verfahren reicht nicht, er liegt typisch 20–50 % daneben.</li>
+	 * <li>Einstellungen, die nicht ins RAM passen, fallen vorher weg.</li>
+	 * </ul>
+	 * Gemessen wird jeweils die Einstellung mit dem größten erwarteten Gewinn je Aufwand, bis keine mehr mindestens
+	 * MIN_CHANCE hat, die bisher beste gleich große um mehr als die Zeittoleranz zu schlagen. Mit --within zählen nur
+	 * Einstellungen nahe am kleinsten Ergebnis. Eigene frühere Ergebnisse gehen wie Messungen ein: auf einer Maschine mit
+	 * vielen Ergebnissen prüft der Modus, was nur andere Maschinen gefunden haben.
+	 */
+	private static final class Estimate {
+		static final double MIN_CHANCE = 0.10;
+		/** Messungen je Familie, verteilt über die Front der bekannten Maschine, bevor die Vorhersage entscheidet */
+		static final int MIN_PROBES = 4;
+		/** auf allen bekannten Maschinen mehr als so viel langsamer als die Front: kein Kandidat */
+		static final double MAX_SLACK = Math.log( 4);
+		/** Anteil des RAMs, den ein Kompressor vorhersehbar brauchen darf */
+		static final double MAX_RAM = 0.9;
+		static final double SIZE_CHECK = 0.0005;
+		static final double SIZE_SCALE = 25;
+		/** so viel kleiner als alles bisher Gemessene zählt als voller Gewinn, weniger anteilig */
+		static final double SIZE_GAIN = 0.01;
+
+		/** eine bekannte Maschine; times enthält nach complete() alle Einstellungen aller Maschinen */
+		final class Source {
+			final String host;
+			final int threads;
+			final Map<String, Result> results = new HashMap<>();
+			final Map<String, String> versions = new HashMap<>();
+			final Map<String, Known> times = new HashMap<>();
+
+			Source( RunData d) {
+				host = d.get( "host");
+				threads = d.threads();
+			}
+			void add( RunData d) {
+				for ( Result r : d.results) {
+					if ( !r.ok() || !families.contains( r.config.family) || !usesMachine( r.config, threads)) {
+						continue;
+					}
+					String key = r.config.effKey();
+					Result old = results.get( key);
+					// alle Threads vor weniger, ungestört vor gestört, dann das neuere
+					if ( old == null || r.config.threads > old.config.threads
+							|| r.config.threads == old.config.threads && ( old.disturbed() || !r.disturbed())) {
+						results.put( key, r);
+						versions.put( key, version( d.get( r.config.family.tool)));
+						times.put( key, new Known( r));
+				}   }
+			}
+		}
+
+		/** Zeit einer Einstellung auf einer bekannten Maschine, gemessen oder aus einer anderen übertragen */
+		final class Known {
+			final Config config;
+			final double logTime, variance;
+			/** beschäftigte Threads (CPU-Zeit / Wandzeit) und Speicher, wie weit sie die Zeit begrenzen, unterscheidet Maschinen */
+			final double busy, rssMB;
+
+			Known( Result r) {
+				config = r.config;
+				logTime = Math.log( Math.max( 1, r.time()));
+				variance = r.timeVariance();
+				busy = r.cpuMS() > 0 && r.comp.wallMS > 0 ? (double) r.cpuMS() / r.comp.wallMS : parallel( config, config.threads);
+				rssMB = r.comp.maxRssKB > 0 ? r.comp.maxRssKB / 1024.0 : -1;
+			}
+			Known( Known from, int threads, double logTime, double variance) {
+				config = from.config.withThreads( threads);
+				double scale = parallel( config, config.threads) / parallel( from.config, from.config.threads);
+				this.logTime = logTime;
+				this.variance = variance;
+				busy = from.busy * scale;
+				rssMB = from.rssMB < 0 ? -1 : from.rssMB * scale;
+			}
+		}
+
+		final class Candidate {
+			final Config config;
+			final String effKey;
+			/** Größe in der Bibliothek; exact: mit derselben Werkzeugversion gemessen, gilt also auch hier */
+			long librarySize;
+			boolean exact;
+			/** erwartete Größe und ihre Unsicherheit (logarithmisch), bei anderer Version aus den Messungen korrigiert */
+			double size, sizeSd;
+			double rssMB = -1;
+			/** Vorhersage: Logarithmus der Zeit in ms und Standardabweichung */
+			double mean, sd = 1;
+			Result measured;
+			boolean dropped;
+
+			Candidate( Config config, String effKey) {
+				this.config = config;
+				this.effKey = effKey;
+			}
+			boolean open() {
+				return measured == null && !dropped;
+			}
+		}
+
+		RunData target;
+		int threads;
+		long inputBytes;
+		final Map<String, Source> sources = new LinkedHashMap<>();
+		final Map<Family, List<Candidate>> candidates = new EnumMap<>( Family.class);
+		/** eigene Ergebnisse (auch solche ohne Gegenstück in der Bibliothek), bestimmen die bisherige Front */
+		final List<Result> own = new ArrayList<>();
+		final Deque<Candidate> probes = new ArrayDeque<>();
+		final List<Double> errors = new ArrayList<>();
+		int measured, tooBig, sizeOk, sizeDiffers, sizeOther;
+		double hours;
+		/** Kandidaten mit mindestens MIN_CHANCE beim letzten pick() und ihre vorhergesagte Dauer */
+		int promising;
+		double promisingHours;
+		String end = "";
+
+		/** Thread-Anzahlen unter der Hälfte lasten die Maschine nicht aus und ergeben bei 7-Zip z.T. andere Größen */
+		boolean usesMachine( Config c, int machineThreads) {
+			return !c.family.multiThreaded || c.threads * 2 >= machineThreads && c.threads <= machineThreads;
+		}
+		double parallel( Config c, int t) {
+			return c.family.parallel( c, t, inputBytes);
+		}
+		String version( String tool) {
+			Matcher m = Pattern.compile( "\\d+\\.\\d+(\\.\\d+)?").matcher( tool);
+			return m.find() ? m.group() : tool;	// "7-Zip (z) 25.01 (x64)" und "7-Zip 25.01 (x64)" (Windows) sind gleich
+		}
+		/** Merkmale einer Einstellung für das Verhältnis neue/bekannte Maschine; die ersten TimeModel.MACHINE hängen von ihr ab */
+		double[] features( Known k, int newThreads, int newMax) {
+			Family f = k.config.family;
+			double[] x = new double[ TimeModel.MACHINE + f.dims.stream().mapToInt( d -> d.categorical ? d.values.length : 1).sum()];
+			x[ 0] = Math.log( parallel( k.config, newThreads) / parallel( k.config, k.config.threads));
+			x[ 1] = k.logTime / 2;
+			x[ 2] = Math.log( Math.max( 0.1, k.busy));
+			x[ 3] = Math.log( Math.max( 10, k.rssMB)) / 3;
+			x[ 4] = f.multiThreaded ? 1.5 * Math.log( (double) newThreads / newMax) : 0;
+			int i = TimeModel.MACHINE;
+			for ( Dim d : f.dims) {
+				int v = k.config.eff( d.name);
+				if ( d.categorical) {
+					x[ i + v] = 1;
+					i += d.values.length;
+				} else {
+					x[ i++] = d.name.equals( "e") ? 0 : d.scaled( v);
+			}   }
+			return x;
+		}
+
+		/** @return false, wenn es für diesen Korpus keine Ergebnisse anderer Maschinen gibt */
+		boolean prepare( RunData target, long inputBytes, Collection<Result> ownResults) {
+			this.target = target;
+			this.inputBytes = inputBytes;
+			threads = target.threads();
+			own.addAll( ownResults);
+			for ( RunData d : loadRuns()) {
+				if ( d.corpus().equals( target.corpus()) && !d.hardwareKey().equals( target.hardwareKey())) {
+					sources.computeIfAbsent( d.hardwareKey(), k -> new Source( d)).add( d);
+			}   }
+			sources.values().removeIf( s -> s.results.isEmpty());
+			if ( sources.isEmpty()) {
+				return false;
+			}
+			for ( Source s : sources.values()) {
+				System.out.println( "library: " + s.results.size() + " settings from " + s.host + " (" + s.threads + " threads)");
+			}
+			for ( Source s : sources.values()) {
+				complete( s);
+			}
+			for ( Family f : families) {
+				createCandidates( f);
+			}
+			return true;
+		}
+
+		/** Zeiten der Einstellungen, die s nicht kennt, aus denen der anderen bekannten Maschinen übertragen */
+		void complete( Source s) {
+			for ( Source from : sources.values()) {
+				if ( from == s) {
+					continue;
+				}
+				for ( Family f : families) {
+					Map<String, Known> todo = new HashMap<>();
+					List<double[]> x = new ArrayList<>();
+					List<double[]> yn = new ArrayList<>();	// Verhältnis, Varianz, Abstand zur Front
+					Map<String, Double> slack = slack( from, f);
+					for ( Map.Entry<String, Result> e : from.results.entrySet()) {
+						if ( e.getValue().config.family != f) {
+							continue;
+						}
+						Known k = new Known( e.getValue());
+						Result r = s.results.get( e.getKey());
+						if ( r == null) {
+							todo.put( e.getKey(), k);
+						} else {
+							Known here = new Known( r);
+							x.add( features( k, r.config.threads, s.threads));
+							yn.add( new double[] { here.logTime - k.logTime, here.variance + k.variance, slack.get( e.getKey())});
+					}   }
+					TimeModel model = TimeModel.fit( x, yn);
+					for ( Map.Entry<String, Known> e : todo.entrySet()) {
+						Known k = e.getValue();
+						int t = f.multiThreaded ? s.threads : 1;
+						double[] p = model.predict( features( k, t, s.threads));
+						double variance = p[ 1] + k.variance;
+						Known old = s.times.get( e.getKey());
+						if ( old == null || variance < old.variance) {
+							s.times.put( e.getKey(), new Known( k, t, k.logTime + p[ 0], variance));
+			}   }   }   }
+		}
+
+		/** Einstellung → logarithmischer Abstand zur schnellsten höchstens gleich großen derselben Familie */
+		Map<String, Double> slack( Source s, Family f) {
+			Map<String, Double> map = new HashMap<>();
+			TreeMap<Long, Double> front = new TreeMap<>();
+			s.results.values().stream().filter( r -> r.config.family == f).forEach( r -> addTo( front, r));
+			s.results.forEach( ( k, r) -> {
+				if ( r.config.family == f) {
+					map.put( k, Math.log( Math.max( 1, r.time())) - best( front, r.size));
+			}   });
+			return map;
+		}
+
+		/** Größe → beste Zeit (logarithmisch) bis zu dieser Größe, nur echte Verbesserungen */
+		void addTo( TreeMap<Long, Double> front, Result r) {
+			double t = Math.log( Math.max( 1, r.time()));
+			Map.Entry<Long, Double> smaller = front.floorEntry( r.size);
+			if ( smaller != null && smaller.getValue() <= t) {
+				return;
+			}
+			front.put( r.size, t);
+			for ( Map.Entry<Long, Double> e = front.higherEntry( r.size);  e != null && e.getValue() >= t;  e = front.higherEntry( r.size)) {
+				front.remove( e.getKey());
+			}
+		}
+		/** beste Zeit bis zur Größe (mit Größentoleranz), unendlich wenn es keine gibt */
+		double best( TreeMap<Long, Double> front, double size) {
+			Map.Entry<Long, Double> e = front.floorEntry( Math.round( size * ( 1 + frontSizeTol)));
+			return e == null ? Double.POSITIVE_INFINITY : e.getValue();
+		}
+
+		void createCandidates( Family f) {
+			Map<String, Result> ownByKey = new HashMap<>();
+			for ( Result r : own) {
+				if ( r.config.family == f) {
+					ownByKey.merge( r.config.setting(), r, ( a, b) -> a.ok() && ( !b.ok() || !a.disturbed()) ? a : b);
+			}   }
+			List<Map<String, Double>> slacks = sources.values().stream().map( s -> slack( s, f)).collect( Collectors.toList());
+			Set<String> keys = new LinkedHashSet<>();
+			sources.values().forEach( s -> s.results.forEach( ( k, r) -> {
+				if ( r.config.family == f) {
+					keys.add( k);
+			}   }));
+			Set<Integer> threadOptions = new TreeSet<>();
+			if ( f.multiThreaded) {
+				( simulate == null ? threadsList : defaultThreads( threads)).stream().filter( t -> t * 2 >= threads && t <= threads).forEach( threadOptions::add);
+				threadOptions.add( threads);
+				if ( target.get( "cores").matches( "\\d+") && Integer.parseInt( target.get( "cores")) * 2 >= threads) {
+					threadOptions.add( Math.min( threads, Integer.parseInt( target.get( "cores"))));
+				}
+			} else {
+				threadOptions.add( 1);
+			}
+			double ramMB = target.get( "ramMB").matches( "\\d+") ? Double.parseDouble( target.get( "ramMB")) : Double.POSITIVE_INFINITY;
+			List<Candidate> list = new ArrayList<>();
+			for ( String key : keys) {
+				if ( slacks.stream().allMatch( s -> s.getOrDefault( key, 99.0) > MAX_SLACK)) {
+					continue;
+				}
+				for ( int t : threadOptions) {
+					Candidate c = null;
+					double nearest = Double.POSITIVE_INFINITY;
+					for ( Source s : sources.values()) {
+						Result r = s.results.get( key);
+						if ( r == null) {
+							continue;
+						}
+						if ( c == null) {
+							c = new Candidate( r.config.withThreads( t), key);
+						}
+						boolean exact = s.versions.get( key).equals( version( target.get( f.tool)));
+						if ( c.librarySize == 0 || exact && !c.exact) {
+							c.size = c.librarySize = r.size;
+							c.exact = exact;
+							c.sizeSd = exact ? 0 : 0.01;
+						}
+						double distance = Math.abs( Math.log( (double) r.config.threads / t));
+						if ( r.comp.maxRssKB > 0 && distance < nearest) {
+							nearest = distance;
+							c.rssMB = r.comp.maxRssKB / 1024.0 * parallel( r.config, t) / parallel( r.config, r.config.threads);
+						}
+					}
+					c.measured = ownByKey.get( key + " t" + t);
+					if ( c.measured == null && c.rssMB > MAX_RAM * ramMB) {
+						tooBig++;
+						c.dropped = true;
+					}
+					list.add( c);
+			}   }
+			candidates.put( f, list);
+		}
+
+		/** Vorhersage für alle offenen Kandidaten der Familie aus den bisherigen Messungen */
+		void predict( Family f) {
+			List<Candidate> list = candidates.get( f);
+			TreeMap<Long, Double> front = new TreeMap<>();
+			own.stream().filter( r -> r.ok() && r.config.family == f).forEach( r -> addTo( front, r));
+			TimeModel best = null;
+			Source ref = null;
+			// Bezug ist die bekannte Maschine, aus deren Zeiten sich die Messungen am besten erklären lassen
+			for ( Source s : sources.values()) {
+				List<double[]> x = new ArrayList<>();
+				List<double[]> yn = new ArrayList<>();
+				for ( Candidate c : list) {
+					if ( c.measured != null && c.measured.ok()) {
+						Known k = s.times.get( c.effKey);
+						double t = Math.log( Math.max( 1, c.measured.time()));
+						x.add( features( k, c.config.threads, threads));
+						yn.add( new double[] { t - k.logTime, k.variance + c.measured.timeVariance(),
+								t - best( front, c.measured.size)});
+				}   }
+				TimeModel m = TimeModel.fit( x, yn);
+				if ( best == null || m.likelihood > best.likelihood) {
+					best = m;
+					ref = s;
+			}   }
+			TimeModel sizes = sizeModel( list, ref);
+			for ( Candidate c : list) {
+				if ( c.open()) {
+					Known k = ref.times.get( c.effKey);
+					double[] x = features( k, c.config.threads, threads);
+					double[] p = best.predict( x);
+					c.mean = k.logTime + p[ 0];
+					c.sd = Math.sqrt( p[ 1] + k.variance + 0.03 * 0.03);
+					if ( !c.exact && sizes != null) {
+						double[] ps = sizes.predict( x);
+						c.size = c.librarySize * Math.exp( ps[ 0] / SIZE_SCALE);
+						c.sizeSd = Math.sqrt( ps[ 1]) / SIZE_SCALE;
+			}   }   }
+		}
+
+		/**
+		 * Größenverhältnis bei anderer Werkzeugversion: zstd 1.5.5 packt mit btultra2 bis 3.6 % schlechter als 1.6.0, mit
+		 * lazy2 gleich gut. Dasselbe Modell wie für die Zeit, nur sind die Unterschiede um SIZE_SCALE kleiner.
+		 */
+		TimeModel sizeModel( List<Candidate> list, Source ref) {
+			List<double[]> x = new ArrayList<>();
+			List<double[]> yn = new ArrayList<>();
+			for ( Candidate c : list) {
+				if ( c.measured != null && c.measured.ok() && !c.exact) {
+					x.add( features( ref.times.get( c.effKey), c.config.threads, threads));
+					yn.add( new double[] { SIZE_SCALE * Math.log( (double) c.measured.size / c.librarySize), 0, -x.size()});
+			}   }
+			return x.isEmpty() ? null : TimeModel.fit( x, yn);
+		}
+
+		/** kleinste erreichbare Größe, unsichere Größen vorsichtig gerechnet: sie verschieben sonst die Grenzen von --within */
+		double smallest() {
+			return Math.min( candidates.values().stream().flatMap( List::stream).filter( Candidate::open).mapToDouble( c -> c.size * ( 1 + 2 * c.sizeSd)).min().orElse( Double.MAX_VALUE),
+					own.stream().filter( Result::ok).mapToDouble( r -> r.size).min().orElse( Double.MAX_VALUE));
+		}
+		boolean relevant( Candidate c, double smallest) {
+			return within.length == 0 || c.size <= smallest * ( 1 + within[ within.length - 1]);
+		}
+
+		/** erste Messungen je Familie: gleichmäßig über die Front der bekannten Maschine, bis ins langsame Viertel */
+		void planProbes() {
+			double smallest = smallest();
+			for ( Family f : families) {
+				List<Candidate> list = candidates.get( f);
+				long known = list.stream().filter( c -> c.measured != null && c.measured.ok()).count();
+				if ( known >= MIN_PROBES) {
+					continue;
+				}
+				Map<Candidate, Double> time = new HashMap<>();
+				list.stream().filter( c -> c.open() && relevant( c, smallest) && ( c.config.threads == threads || !f.multiThreaded)).forEach( c ->
+						time.put( c, sources.values().stream().map( s -> s.times.get( c.effKey)).min( Comparator.comparingDouble( k -> k.variance)).get().logTime));
+				List<Candidate> front = new ArrayList<>( time.keySet());
+				front.sort( Comparator.<Candidate>comparingDouble( time::get).thenComparingDouble( c -> c.size).thenComparing( c -> c.config.key));
+				double min = Double.POSITIVE_INFINITY;
+				for ( Iterator<Candidate> i = front.iterator();  i.hasNext();) {
+					Candidate c = i.next();
+					if ( c.size < min * ( 1 - frontSizeTol)) {
+						min = c.size;
+					} else {
+						i.remove();
+				}   }
+				double last = ( front.size() - 1) * ( within.length == 0 ? 0.75 : 1);
+				for ( int i = 0;  i < MIN_PROBES && !front.isEmpty();  i++) {
+					Candidate c = front.get( (int) Math.round( last * i / ( MIN_PROBES - 1)));
+					if ( !probes.contains( c)) {
+						probes.add( c);
+				}   }
+			}
+		}
+
+		/** Kandidat mit dem größten erwarteten Gewinn je Aufwand, null wenn keiner mehr lohnt */
+		Candidate pick() {
+			Candidate next = probes.poll();
+			if ( next != null) {
+				return next;
+			}
+			TreeMap<Long, Double> front = new TreeMap<>();
+			own.stream().filter( Result::ok).forEach( r -> addTo( front, r));
+			double smallest = smallest();
+			promising = 0;
+			promisingHours = 0;
+			double left = Math.log( Math.max( 1, deadline - System.currentTimeMillis()));
+			double bestScore = 0;
+			end = "nothing left with a chance of " + Math.round( MIN_CHANCE * 100) + "% to be " + pct( frontTimeTol * 100) + "% faster";
+			for ( List<Candidate> list : candidates.values()) {
+				for ( Candidate c : list) {
+					if ( !c.open() || !relevant( c, smallest)) {
+						continue;
+					}
+					double gain = 0;
+					if ( within.length == 0) {
+						double best = best( front, c.size);
+						// kleiner als alles Gemessene: Gewinn ist die Größe, nicht die Zeit
+						gain = best < Double.POSITIVE_INFINITY || front.isEmpty() ? gain( c, best) : smallerGain( c, front.firstKey());
+					}
+					for ( double w : within) {
+						if ( c.size <= smallest * ( 1 + w)) {
+							gain = Math.max( gain, gain( c, best( front, smallest * ( 1 + w) / ( 1 + frontSizeTol))));
+					}   }
+					if ( gain > 0 && c.mean > left) {
+						end = "budget exhausted";
+						continue;
+					}
+					if ( gain > 0) {
+						promising++;
+						promisingHours += Math.exp( c.mean) / 3.6e6;
+					}
+					double score = gain * Math.exp( -c.mean / 2);
+					if ( score > bestScore) {
+						bestScore = score;
+						next = c;
+			}   }   }
+			return next;
+		}
+
+		/** Gewinn (0..1), wenn c wahrscheinlich kleiner wird als das bisher kleinste Ergebnis */
+		double smallerGain( Candidate c, double smallest) {
+			double less = Math.log( smallest * ( 1 - frontSizeTol) / c.size);
+			double p = c.sizeSd > 0 ? normal( less / c.sizeSd) : less > 0 ? 1 : 0;
+			return p < MIN_CHANCE ? 0 : p * Math.min( 1, Math.max( frontSizeTol, less) / SIZE_GAIN);
+		}
+
+		/** erwartete Verbesserung (logarithmisch, höchstens 1) gegenüber der Zeit best, 0 unter MIN_CHANCE */
+		double gain( Candidate c, double best) {
+			if ( best == Double.POSITIVE_INFINITY) {
+				return 1;	// so klein war noch nichts
+			}
+			double z = ( best - Math.log1p( frontTimeTol) - c.mean) / c.sd;
+			double p = normal( z);
+			return p < MIN_CHANCE ? 0 : Math.min( 1, c.sd * ( z * p + Math.exp( -z * z / 2) / Math.sqrt( 2 * Math.PI)));
+		}
+
+		/** Verteilungsfunktion der Normalverteilung (Abramowitz/Stegun 26.2.17) */
+		double normal( double z) {
+			double t = 1 / ( 1 + 0.2316419 * Math.abs( z));
+			double tail = Math.exp( -z * z / 2) / Math.sqrt( 2 * Math.PI) * t
+					* ( 0.319381530 + t * ( -0.356563782 + t * ( 1.781477937 + t * ( -1.821255978 + t * 1.330274429))));
+			return z > 0 ? 1 - tail : tail;
+		}
+
+		/** misst mit measure, bis nichts mehr lohnt; measure liefert null, wenn das Budget erschöpft ist */
+		void search( Function<Candidate, Result> measure) {
+			planProbes();
+			for ( Family f : families) {
+				predict( f);
+			}
+			for ( Candidate c = pick();  c != null;  c = pick()) {
+				if ( simulate == null) {
+					System.out.println( String.format( Locale.US, "next %s: %s, expecting ratio %.3f%s, %.0f s (%.0f..%.0f)", ESTIMATE, c.config.key,
+							inputBytes / c.size, c.exact ? "" : " (other version)", Math.exp( c.mean) / 1e3,
+							Math.exp( c.mean - c.sd) / 1e3, Math.exp( c.mean + c.sd) / 1e3));
+				}
+				Family f = c.config.family;
+				boolean modelled = candidates.get( f).stream().filter( o -> o.measured != null && o.measured.ok()).count() >= MIN_PROBES;
+				Result r = measure.apply( c);
+				if ( r == null) {
+					end = "budget exhausted";
+					break;
+				}
+				c.measured = r;
+				own.add( r);
+				measured++;
+				hours += Math.max( 0, r.comp.wallMS) / 3.6e6;
+				if ( r.ok()) {
+					if ( modelled) {
+						errors.add( Math.abs( Math.log( Math.max( 1, r.time())) - c.mean));
+					}
+					if ( !c.exact) {
+						sizeOther++;
+					} else if ( Math.abs( (double) r.size / c.librarySize - 1) <= SIZE_CHECK) {
+						sizeOk++;
+					} else {
+						sizeDiffers++;
+						System.out.println( String.format( Locale.US, "WARNING: %s has %d bytes, expected %d from the library (same %s version, different file order?)",
+								c.config.key, r.size, c.librarySize, f.tool));
+					}
+				} else if ( c.rssMB > 0) {
+					// wahrscheinlich zu wenig Speicher: was mindestens so viel braucht, nicht mehr versuchen
+					for ( Candidate o : candidates.get( f)) {
+						if ( o.open() && o.rssMB >= c.rssMB * 0.95) {
+							o.dropped = true;
+							tooBig++;
+					}   }
+				}
+				predict( f);
+			}
+			summary();
+		}
+
+		void summary() {
+			errors.sort( null);
+			int all = candidates.values().stream().mapToInt( List::size).sum();
+			searchNotes.clear();
+			searchNotes.add( String.format( Locale.US, "estimate from %s: %d measured in %.1f h, %d candidates, %d of them skipped (memory); stopped: %s",
+					sources.values().stream().map( s -> s.host).collect( Collectors.joining( ", ")), measured, hours, all, tooBig, end));
+			if ( !errors.isEmpty()) {
+				searchNotes.add( String.format( Locale.US, "time prediction was off by %.0f%% (median), %.0f%% (90th percentile)",
+						100 * Math.expm1( errors.get( errors.size() / 2)), 100 * Math.expm1( errors.get( errors.size() * 9 / 10))));
+			}
+			searchNotes.add( "sizes: " + sizeOk + " as in the library, " + sizeDiffers + " different"
+					+ ( sizeOther > 0 ? ", " + sizeOther + " not comparable (library has another tool version)" : ""));
+			searchNotes.forEach( System.out::println);
+		}
+
+		/** nach prepare() */
+		void run( Inputs in) {
+			if ( dryRun) {
+				planProbes();
+				for ( Family f : families) {
+					predict( f);
+				}
+				int open = candidates.values().stream().mapToInt( l -> (int) l.stream().filter( Candidate::open).count()).sum();
+				System.out.println( "dry " + ESTIMATE + ": " + open + " open candidates, " + tooBig + " skipped (memory), first step:");
+				Candidate first = probes.isEmpty() ? pick() : null;
+				if ( first != null) {
+					probes.add( first);
+					System.out.println( String.format( Locale.US, "dry %s: %d of them promising, %.1f h if all were measured (each result usually rules out many)",
+							ESTIMATE, promising, promisingHours));
+				}
+				probes.forEach( c -> System.out.println( "dry " + ESTIMATE + ": " + c.config.key));
+				return;
+			}
+			search( c -> {
+				if ( System.currentTimeMillis() > deadline || !runAll( Collections.singletonList( c.config), ESTIMATE, in)) {
+					return null;
+				}
+				return byKey.get( c.config.key);
+			});
+		}
+
+		/**
+		 * Probe aufs Exempel: tut so, als wäre host unbekannt, und schlägt statt zu messen in dessen Ergebnissen nach.
+		 * Kandidaten sind nur Einstellungen, die auch dort gemessen sind; der Verlust bezieht sich auf die beste davon.
+		 */
+		void simulate( String host) {
+			List<RunData> runs = loadRuns();
+			RunData t = runs.stream().filter( d -> d.get( "host").equals( host)).max( Comparator.comparingInt( d -> d.results.size()))
+					.orElseThrow( () -> new IllegalArgumentException( "no results from " + host));
+			Map<String, Result> truth = new HashMap<>();
+			double sweep = 0;
+			for ( RunData d : runs) {
+				if ( d.hardwareKey().equals( t.hardwareKey()) && d.corpus().equals( t.corpus())) {
+					for ( Result r : d.results) {
+						if ( r.ok() && families.contains( r.config.family)) {
+							sweep += r.comp.wallMS / 3.6e6;
+							truth.merge( r.config.setting(), r, ( a, b) -> a.disturbed() && !b.disturbed() ? b : a);
+			}   }   }   }
+			if ( truth.isEmpty() || !prepare( t, truth.values().iterator().next().inputBytes, Collections.emptyList())) {
+				throw new IllegalArgumentException( "nothing to compare with " + host);
+			}
+			candidates.values().forEach( l -> l.removeIf( c -> !truth.containsKey( c.effKey + " t" + c.config.threads)));
+			families.removeIf( f -> candidates.get( f).isEmpty());
+			candidates.keySet().retainAll( families);
+			search( c -> truth.get( c.effKey + " t" + c.config.threads));
+
+			List<Result> all = candidates.values().stream().flatMap( List::stream)
+					.map( c -> truth.get( c.effKey + " t" + c.config.threads)).collect( Collectors.toList());
+			System.out.println( String.format( Locale.US, "simulated %s: %d runs, %.1f h; all %d results from there took %.0f h", host, measured, hours,
+					truth.size(), sweep));
+			TreeMap<Long, Double> found = new TreeMap<>();
+			own.stream().filter( Result::ok).forEach( r -> addTo( found, r));
+			if ( within.length == 0) {
+				List<Result> front = paretoFront( all);
+				List<Double> loss = front.stream().filter( r -> best( found, r.size) < Double.POSITIVE_INFINITY)
+						.map( r -> Math.max( 0, best( found, r.size) - Math.log( Math.max( 1, r.time())))).sorted().collect( Collectors.toList());
+				System.out.println( String.format( Locale.US, "smallest found is %.2f%% larger than the smallest there, %d of %d best settings are smaller",
+						100.0 * found.firstKey() / front.get( front.size() - 1).size - 100, front.size() - loss.size(), front.size()));
+				System.out.println( String.format( Locale.US, "slower than the best measured setting of the same size: median %.0f%%, 90%% within %.0f%%, worst %.0f%%",
+						100 * Math.expm1( loss.get( loss.size() / 2)), 100 * Math.expm1( loss.get( loss.size() * 9 / 10)),
+						100 * Math.expm1( loss.get( loss.size() - 1))));
+			}
+			for ( double w : within.length > 0 ? within : FASTEST_WITHIN) {
+				double limit = all.stream().mapToLong( r -> r.size).min().orElse( 0) * ( 1 + w);
+				Result best = fastestBelow( all, limit), mine = fastestBelow( own, limit);
+				if ( mine == null) {
+					System.out.println( "fastest within " + pct( w * 100) + "% of the smallest: nothing found");
+					continue;
+				}
+				System.out.println( String.format( Locale.US, "fastest within %s%% of the smallest: found %.0f s, best %.0f s (%+.0f%%)  %s", pct( w * 100),
+						mine.time() / 1e3, best.time() / 1e3, 100.0 * mine.time() / best.time() - 100, mine.config.key));
+			}
+		}
+	}
+
+	/**
+	 * Gauß-Prozess für den Logarithmus des Zeitverhältnisses zweier Maschinen: unbekannter Faktor + linearer Anteil (Merkmale
+	 * der Maschine und Parameter getrennt gewichtet) + glatte Abweichung + Messrauschen. Die Gewichte werden aus einem
+	 * kleinen Raster nach der Wahrscheinlichkeit der Messungen gewählt.
+	 */
+	private static final class TimeModel {
+		/** so viele Merkmale am Anfang beschreiben die Maschine, der Rest die Parameter */
+		static final int MACHINE = 5;
+		/** mehr Messungen verbessern die Vorhersage kaum, der Aufwand wächst mit der dritten Potenz */
+		static final int MAX_POINTS = 200;
+		static final double OFFSET_SD = 1;
+		static final double[] MACHINE_SD = { 0.1, 0.4}, PARAM_SD = { 0.03, 0.1, 0.2}, SMOOTH_SD = { 0.1, 0.25, 0.5}, NOISE_SD = { 0.04, 0.08, 0.2};
+
+		double[][] x = {};
+		double[] mean = {};
+		double[] weights;
+		double[][] chol;
+		double machineVar = 0.3 * 0.3, paramVar = 0.1 * 0.1, smoothVar = 0.25 * 0.25;
+		double likelihood = Double.NEGATIVE_INFINITY;
+
+		/** @param yn je Messung Verhältnis, zusätzliche Varianz, Abstand zur Front (bei zu vielen zählen die nächsten) */
+		static TimeModel fit( List<double[]> x, List<double[]> yn) {
+			TimeModel best = new TimeModel();
+			if ( x.isEmpty()) {
+				return best;
+			}
+			int[] order = IntStream.range( 0, x.size()).boxed().sorted( Comparator.comparingDouble( i -> yn.get( i)[ 2]))
+					.limit( MAX_POINTS).mapToInt( Integer::intValue).toArray();
+			double[] mean = new double[ x.get( 0).length];
+			for ( int i : order) {
+				for ( int j = 0;  j < mean.length;  j++) {
+					mean[ j] += x.get( i)[ j] / order.length;
+			}   }
+			double[][] px = IntStream.of( order).mapToObj( i -> minus( x.get( i), mean)).toArray( double[][]::new);
+			double[] y = IntStream.of( order).mapToDouble( i -> yn.get( i)[ 0]).toArray();
+			double[] extra = IntStream.of( order).mapToDouble( i -> yn.get( i)[ 1]).toArray();
+			if ( order.length < 8) {	// zu wenig, um Gewichte zu wählen
+				best.solve( px, mean, y, extra, 0.06);
+				return best;
+			}
+			for ( double m : MACHINE_SD) for ( double p : PARAM_SD) for ( double s : SMOOTH_SD) for ( double n : NOISE_SD) {
+				TimeModel t = new TimeModel();
+				t.machineVar = m * m;
+				t.paramVar = p * p;
+				t.smoothVar = s * s;
+				t.solve( px, mean, y, extra, n);
+				if ( t.likelihood > best.likelihood) {
+					best = t;
+			}   }
+			return best;
+		}
+
+		static double[] minus( double[] a, double[] b) {
+			double[] c = new double[ a.length];
+			for ( int i = 0;  i < a.length;  i++) {
+				c[ i] = a[ i] - b[ i];
+			}
+			return c;
+		}
+
+		double kernel( double[] a, double[] b) {
+			double m = 0, p = 0, d2 = 0;
+			for ( int i = 0;  i < a.length;  i++) {
+				if ( i < MACHINE) m += a[ i] * b[ i]; else p += a[ i] * b[ i];
+				double d = a[ i] - b[ i];
+				d2 += d * d;
+			}
+			return OFFSET_SD * OFFSET_SD + machineVar * m + paramVar * p + smoothVar * Math.exp( -d2 / 9);
+		}
+
+		void solve( double[][] px, double[] mean, double[] y, double[] extra, double noise) {
+			int n = y.length;
+			double[][] l = new double[ n][];
+			double logDet = 0;
+			for ( int i = 0;  i < n;  i++) {
+				l[ i] = new double[ i + 1];
+				for ( int j = 0;  j <= i;  j++) {
+					double sum = kernel( px[ i], px[ j]) + ( i == j ? noise * noise + extra[ i] : 0);
+					for ( int k = 0;  k < j;  k++) {
+						sum -= l[ i][ k] * l[ j][ k];
+					}
+					l[ i][ j] = i == j ? Math.sqrt( Math.max( sum, 1e-9)) : sum / l[ j][ j];
+				}
+				logDet += Math.log( l[ i][ i]);
+			}
+			double[] a = forward( l, y);
+			double fit = 0;
+			for ( double v : a) {
+				fit += v * v;
+			}
+			for ( int i = n - 1;  i >= 0;  i--) {
+				for ( int k = i + 1;  k < n;  k++) {
+					a[ i] -= l[ k][ i] * a[ k];
+				}
+				a[ i] /= l[ i][ i];
+			}
+			this.x = px;
+			this.mean = mean;
+			this.chol = l;
+			this.weights = a;
+			this.likelihood = -fit / 2 - logDet - n * Math.log( 2 * Math.PI) / 2;
+		}
+
+		static double[] forward( double[][] l, double[] y) {
+			double[] a = y.clone();
+			for ( int i = 0;  i < a.length;  i++) {
+				for ( int k = 0;  k < i;  k++) {
+					a[ i] -= l[ i][ k] * a[ k];
+				}
+				a[ i] /= l[ i][ i];
+			}
+			return a;
+		}
+
+		/** @return Mittelwert und Varianz */
+		double[] predict( double[] features) {
+			if ( x.length == 0) {
+				return new double[] { 0, OFFSET_SD * OFFSET_SD};
+			}
+			double[] q = minus( features, mean);
+			double[] k = new double[ x.length];
+			double m = 0;
+			for ( int i = 0;  i < k.length;  i++) {
+				k[ i] = kernel( q, x[ i]);
+				m += k[ i] * weights[ i];
+			}
+			double var = kernel( q, q);
+			for ( double v : forward( chol, k)) {
+				var -= v * v;
+			}
+			return new double[] { m, Math.max( var, 1e-6)};
+		}
+	}
+
 	/** Nachbarn von c mit ihrer Schrittart, z.B. "level-", "fb+", "mf=bt5", "d++" (Sprung zum größten Wert) */
 	private static Map<Config, String> neighbors( Config c, Set<String> skip) {
 		Family f = c.family;
 		Map<Config, String> map = new LinkedHashMap<>();
-		for ( int l : stepNeighbors( f.levels(), c.level)) {
-			map.putIfAbsent( c.withLevel( l), stepType( LEVEL, c.level, l, null));
+		int[] levels = f.levels();
+		for ( int l : stepNeighbors( levels, c.level)) {
+			// Level überspringen, die mit den angegebenen Parametern nichts ändern
+			int i = Arrays.binarySearch( levels, l), step = l > c.level ? 1 : -1;
+			while ( i >= 0 && i < levels.length && c.withLevel( levels[ i]).setting().equals( c.setting())) {
+				i += step;
+			}
+			if ( i >= 0 && i < levels.length) {
+				map.putIfAbsent( c.withLevel( levels[ i]), stepType( LEVEL, c.level, l, null));
+			}
 		}
 		if ( f.multiThreaded) {
 			for ( int t : stepNeighbors( threadsList.stream().mapToInt( Integer::intValue).toArray(), c.threads)) {
@@ -1521,6 +2482,13 @@ public class CompressBench2 {
 					case "dry-run":   dryRun = true; break;
 					case "compare":   compareOnly = true; break;
 					case "no-compare": compareAfter = false; break;
+					case "export":    exportOnly = true; break;
+					case "estimate":  phases = new LinkedHashSet<>( Collections.singletonList( ESTIMATE)); break;
+					case "simulate":  simulate = value; break;
+					case "within":
+						phases = new LinkedHashSet<>( Collections.singletonList( ESTIMATE));
+						within = Arrays.stream( value.split( ",")).mapToDouble( v -> Double.parseDouble( v) / 100).sorted().toArray();
+						break;
 					case "rerun":
 						for ( String what : value.split( ",")) {
 							rerun.add( Arrays.stream( Family.values()).anyMatch( f -> f.name().equalsIgnoreCase( what))
@@ -1538,7 +2506,7 @@ public class CompressBench2 {
 				if ( f.isDirectory()) {
 					File[] children = f.listFiles( c -> c.isFile() && !c.getName().startsWith( COMPRESS_BENCH));
 					if ( children != null) {
-						Arrays.sort( children);
+						Arrays.sort( children, Comparator.comparing( File::getName));
 						files.addAll( Arrays.asList( children));
 					}
 				} else {
@@ -1546,18 +2514,18 @@ public class CompressBench2 {
 				}
 			}
 		}
-		if ( files.isEmpty() && !compareOnly) {
+		if ( files.isEmpty() && !compareOnly && !exportOnly && simulate == null) {
 			files = findFiles();
 		}
 		return files == null ? null : files.stream().map( File::getAbsoluteFile).collect( Collectors.toList());
 	}
 
-	private static List<Integer> defaultThreads() {
+	private static List<Integer> defaultThreads( int max) {
 		List<Integer> list = new ArrayList<>();
-		for ( int t = 1;  t < maxThreads;  t *= 2) {
+		for ( int t = 1;  t < max;  t *= 2) {
 			list.add( t);
 		}
-		list.add( maxThreads);
+		list.add( max);
 		return list;
 	}
 
@@ -1635,9 +2603,13 @@ public class CompressBench2 {
 				return Integer.MAX_VALUE;
 			}
 		}
-		/** ein späteres Ergebnis derselben Konfiguration (Nachmessung) ersetzt das frühere */
+		/** ein späteres Ergebnis derselben Konfiguration (Nachmessung) ersetzt das frühere, außer es ist stärker gestört */
 		void add( Result r) {
-			Result old = byKey.put( r.config.key, r);
+			Result old = byKey.get( r.config.key);
+			if ( old != null && old.ok() && r.ok() && r.disturbed() && r.slowdown() > old.slowdown()) {
+				return;
+			}
+			byKey.put( r.config.key, r);
 			if ( old != null) {
 				results.set( results.indexOf( old), r);
 			} else {
@@ -1728,11 +2700,13 @@ public class CompressBench2 {
 			if ( line.startsWith( "model name")) {
 				return cpuInfoValue( line);
 		}   }
-		String id = System.getenv( "PROCESSOR_IDENTIFIER");	// Windows
+		String id = System.getenv( "PROCESSOR_IDENTIFIER");	// Windows, z.B. "AMD64 Family 25 Model 97 ..."
 		if ( id != null) {
-			return id;
+			String name = outputMatch( "ProcessorNameString\\s+REG_SZ\\s+(.*\\S)", "reg", "query",
+					"HKLM\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "/v", "ProcessorNameString");
+			return name != null ? name : id;
 		}
-		String mac = firstOutputLine( "sysctl", "-n", "machdep.cpu.brand_string");
+		String mac = outputMatch( "(.+)", "sysctl", "-n", "machdep.cpu.brand_string");
 		return mac != null ? mac : System.getProperty( "os.arch");
 	}
 
@@ -1748,8 +2722,11 @@ public class CompressBench2 {
 		if ( !cores.isEmpty()) {
 			return String.valueOf( cores.size());
 		}
-		String mac = firstOutputLine( "sysctl", "-n", "hw.physicalcpu");
-		return mac != null ? mac : "?";
+		String cores2 = isWindows()
+				? outputMatch( "^(\\d+)$", "powershell", "-NoProfile", "-Command",
+						"(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfCores -Sum).Sum")
+				: outputMatch( "^(\\d+)$", "sysctl", "-n", "hw.physicalcpu");
+		return cores2 != null ? cores2 : "?";
 	}
 
 	private static long totalRam() {
@@ -1796,16 +2773,27 @@ public class CompressBench2 {
 		}
 	}
 
-	private static String firstOutputLine( String... cmd) {
+	/** erste Gruppe von regex aus der ersten passenden Ausgabezeile, null wenn keine passt oder das Kommando fehlt */
+	private static String outputMatch( String regex, String... cmd) {
 		try {
 			Process p = new ProcessBuilder( cmd).redirectErrorStream( true).start();
+			p.getOutputStream().close();
+			String found = null;
 			try ( BufferedReader reader = new BufferedReader( new InputStreamReader( p.getInputStream()))) {
-				String line = reader.readLine();
-				return p.waitFor() == 0 && line != null && !line.trim().isEmpty() ? line.trim() : null;
-			}
+				String line;
+				while ( ( line = reader.readLine()) != null) {
+					Matcher m = Pattern.compile( regex).matcher( line.trim());
+					if ( found == null && m.find()) {
+						found = m.group( 1);
+			}   }   }
+			return p.waitFor() == 0 ? found : null;
 		} catch ( Exception e) {
 			return null;
 		}
+	}
+
+	private static boolean isWindows() {
+		return System.getProperty( "os.name").contains( "Win");
 	}
 
 	/** Dateianzahl, Größe und CRC über Namen und Größen: Vergleich nur bei gleichem Korpus sinnvoll */
@@ -1821,19 +2809,113 @@ public class CompressBench2 {
 		return files.size() + " files, " + total + " bytes, crc " + Long.toHexString( crc.getValue());
 	}
 
+	/**
+	 * alle CSVs dieses Programms im aktuellen Verzeichnis, einzeln oder in Bibliotheken (LIBRARY*.zip): Name → Zeilen, nach
+	 * Namen sortiert, also je Maschine nach Datum. Jeder Lauf hat seine eigene Datei, deshalb ist Zusammenführen einfach
+	 * Nebeneinanderlegen. Mehrfach vorhandene Dateien zählen einmal: die einzelne CSV vor der in einer Bibliothek, unter
+	 * Bibliotheken die längste (eine kann während des Laufs exportiert worden sein).
+	 */
+	private static SortedMap<String, List<String>> loadCsvs() {
+		SortedMap<String, List<String>> csvs = new TreeMap<>();
+		File[] files = new File( System.getProperty( "user.dir")).listFiles( f -> f.isFile() && f.getName().startsWith( COMPRESS_BENCH));
+		if ( files == null) {
+			return csvs;
+		}
+		for ( File f : files) {
+			if ( f.getName().startsWith( LIBRARY) && f.getName().endsWith( ".zip")) {
+				try ( ZipFile zip = new ZipFile( f)) {
+					for ( ZipEntry e : Collections.list( zip.entries())) {
+						if ( e.getName().startsWith( COMPRESS_BENCH) && e.getName().endsWith( CSV)) {
+							csvs.merge( e.getName(), readLines( zip.getInputStream( e)), ( a, b) -> a.size() >= b.size() ? a : b);
+					}   }
+				} catch ( IOException e) {
+					System.out.println( "skipping " + f.getName() + ": " + e);
+		}   }   }
+		for ( File f : files) {
+			if ( f.getName().endsWith( CSV)) {
+				try {
+					csvs.put( f.getName(), readLines( new FileInputStream( f)));
+				} catch ( IOException e) {
+					System.out.println( "skipping " + f.getName() + ": " + e);
+		}   }   }
+		return csvs;
+	}
+
+	private static List<String> readLines( InputStream in) throws IOException {
+		try ( BufferedReader reader = new BufferedReader( new InputStreamReader( in, StandardCharsets.UTF_8))) {
+			return reader.lines().collect( Collectors.toList());
+		} catch ( UncheckedIOException e) {
+			throw e.getCause();
+		}
+	}
+
+	/**
+	 * schreibt alle bekannten Ergebnisse in eine Datei zum Mitnehmen auf die nächste Maschine. Kommandozeilen, Aufruf und
+	 * temporäres Verzeichnis bleiben weg: sie enthalten Pfade und Benutzernamen und machen fast die ganze Größe aus.
+	 */
+	private static void exportLibrary() throws IOException {
+		SortedMap<String, List<String>> csvs = loadCsvs();
+		String name = LIBRARY + hostName().replaceAll( "[^A-Za-z0-9._-]", "_") + "-" + outFormat.format( new Date()) + ".zip";
+		int files = 0;
+		long rows = 0;
+		try ( ZipOutputStream zip = new ZipOutputStream( new FileOutputStream( name))) {
+			PrintWriter out = new PrintWriter( new OutputStreamWriter( zip, StandardCharsets.UTF_8));
+			for ( Map.Entry<String, List<String>> e : csvs.entrySet()) {
+				if ( e.getValue().isEmpty() || !e.getValue().get( 0).startsWith( RunData.MAGIC)) {
+					continue;
+				}
+				zip.putNextEntry( new ZipEntry( e.getKey()));
+				for ( String line : e.getValue()) {
+					if ( line.startsWith( "#args" + CSV_SEP) || line.startsWith( "#tmp" + CSV_SEP)) {
+						continue;
+					}
+					String[] a = line.split( CSV_SEP, -1);
+					if ( !line.startsWith( "#") && a.length > CSV_COMMAND && !a[ CSV_COMMAND].equals( "Command")) {
+						a[ CSV_COMMAND] = "";
+						line = String.join( CSV_SEP, a);
+						rows++;
+					}
+					out.print( line + "\n");
+				}
+				out.flush();
+				zip.closeEntry();
+				files++;
+		}   }
+		System.out.println( "library: " + name + " (" + files + " runs, " + rows + " results, " + new File( name).length() / 1024 + " KB)");
+	}
+
+	/**
+	 * für den Vergleich: dieselbe Einstellung steht auf allen Maschinen in derselben Zeile, auch wenn die eine sie unter -mx8 und
+	 * die andere unter -mx9 gemessen hat. Angezeigt wird die kürzeste Schreibweise. Reine Level behalten ihre eigene Zeile.
+	 */
+	private static List<RunData> mergeSettings( List<RunData> runs) {
+		Map<String, Config> shortest = new HashMap<>();
+		for ( RunData d : runs) {
+			for ( Result r : d.results) {
+				shortest.merge( r.config.setting(), r.config, ( a, b) -> Comparator.<Config>comparingInt( c -> c.params.size())
+						.thenComparing( CONFIG_ORDER.reversed()).compare( a, b) <= 0 ? a : b);
+		}   }
+		List<RunData> merged = new ArrayList<>();
+		for ( RunData d : runs) {
+			RunData m = new RunData();
+			m.label = d.label;
+			m.info.putAll( d.info);
+			m.files.addAll( d.files);
+			for ( Result r : d.results) {
+				m.add( r.config.params.isEmpty() ? r : r.as( shortest.get( r.config.setting())));
+			}
+			merged.add( m);
+		}
+		return merged;
+	}
+
 	/** liest alle CSVs dieses Programms im aktuellen Verzeichnis, zusammengeführt je Maschine und Korpus */
 	private static List<RunData> loadRuns() {
-		File[] csvs = new File( System.getProperty( "user.dir"))
-				.listFiles( f -> f.isFile() && f.getName().startsWith( COMPRESS_BENCH) && f.getName().endsWith( CSV));
 		Map<String, RunData> groups = new LinkedHashMap<>();
-		if ( csvs == null) {
-			return new ArrayList<>();
-		}
-		Arrays.sort( csvs);
-		for ( File csv : csvs) {
-			RunData file = readCsv( csv);
+		for ( Map.Entry<String, List<String>> csv : loadCsvs().entrySet()) {
+			RunData file = readCsv( csv.getKey(), csv.getValue());
 			if ( file == null) {
-				System.out.println( "skipping " + csv.getName() + ": no " + RunData.MAGIC + " header");
+				System.out.println( "skipping " + csv.getKey() + ": no " + RunData.MAGIC + " header");
 				continue;
 			}
 			String key = file.groupKey() + "|" + file.corpus();
@@ -1849,31 +2931,25 @@ public class CompressBench2 {
 		return new ArrayList<>( groups.values());
 	}
 
-	private static RunData readCsv( File csv) {
-		try ( BufferedReader reader = new BufferedReader( new FileReader( csv))) {
-			String line = reader.readLine();
-			if ( line == null || !line.startsWith( RunData.MAGIC)) {
-				return null;
-			}
-			RunData data = new RunData();
-			data.files.add( csv.getName());
-			while ( ( line = reader.readLine()) != null) {
-				if ( line.startsWith( "#")) {
-					String[] kv = line.substring( 1).split( CSV_SEP, 2);
-					if ( kv.length == 2) {
-						data.info.put( kv[ 0], kv[ 1]);
-					}
-				} else if ( !line.startsWith( "Family" + CSV_SEP) && !line.trim().isEmpty()) {
-					Result r = parseResult( line);
-					if ( r != null) {
-						data.add( r);
-				}   }
-			}
-			return data;
-		} catch ( IOException e) {
-			e.printStackTrace();
+	private static RunData readCsv( String name, List<String> lines) {
+		if ( lines.isEmpty() || !lines.get( 0).startsWith( RunData.MAGIC)) {
 			return null;
 		}
+		RunData data = new RunData();
+		data.files.add( name);
+		for ( String line : lines.subList( 1, lines.size())) {
+			if ( line.startsWith( "#")) {
+				String[] kv = line.substring( 1).split( CSV_SEP, 2);
+				if ( kv.length == 2) {
+					data.info.put( kv[ 0], kv[ 1]);
+				}
+			} else if ( !line.startsWith( "Family" + CSV_SEP) && !line.trim().isEmpty()) {
+				Result r = parseResult( line);
+				if ( r != null) {
+					data.add( r);
+			}   }
+		}
+		return data;
 	}
 
 	private static Result parseResult( String line) {
@@ -1950,13 +3026,21 @@ public class CompressBench2 {
 					d.results.stream().filter( r -> r.config.family == f).collect( Collectors.collectingAndThen(
 							Collectors.toList(), CompressBench2::paretoFront)).forEach( r -> front.add( r.config.key));
 			}   }
+			// dieselbe wirksame Einstellung unter einem anderen -mx ungestört gemessen oder schon vorgemerkt: nicht nochmal messen
+			Set<String> covered = new HashSet<>();
+			if ( rerun.contains( "disturbed")) {
+				d.results.stream().filter( r -> r.ok() && !r.disturbed())
+						.forEach( r -> covered.add( r.config.setting()));
+			}
 			int count = 0;
 			for ( Result r : d.results) {
 				if ( !usable.contains( r.config.family) || byKey.containsKey( r.config.key)) {
 					continue;
 				}
 				boolean again = rerun.contains( r.config.family.name())
-						|| r.ok() && ( rerun.contains( "disturbed") && r.disturbed() || front.contains( r.config.key));
+						|| r.ok() && ( rerun.contains( "disturbed") && r.disturbed()
+								&& covered.add( r.config.setting())
+								|| front.contains( r.config.key));
 				if ( again) {
 					rerunConfigs.add( r.config);
 					if ( r.step != null) {
@@ -1964,7 +3048,7 @@ public class CompressBench2 {
 					}
 				} else {
 					results.add( r);
-					byKey.put( r.config.key, r);
+					remember( r.config, r);
 					count++;
 			}   }
 			if ( count > 0) {
@@ -1990,7 +3074,7 @@ public class CompressBench2 {
 		String dateS = outFormat.format( new Date());
 		int n = 0;
 		for ( Map.Entry<String, List<RunData>> e : byCorpus.entrySet()) {
-			List<RunData> runs = e.getValue();
+			List<RunData> runs = mergeSettings( e.getValue());
 			if ( runs.size() < 2) {
 				System.out.println( "corpus " + e.getKey() + ": only " + runs.get( 0).get( "host") + ", nothing to compare");
 				continue;
@@ -2219,6 +3303,8 @@ public class CompressBench2 {
 				out.println( "no effect around " + f.anchor().key + ": " + flat);
 			}
 		}
+		out.println();
+		writeFastest( out);
 		if ( !runNotes.isEmpty()) {
 			out.println();
 			out.println( "=== notes");
@@ -2231,8 +3317,8 @@ public class CompressBench2 {
 		}
 		long disturbed = results.stream().filter( Result::disturbed).count();
 		out.println();
-		out.println( "! = disturbed (other processes > " + (int) DISTURBED_OTHER_PCT + "% of the machine or swap-in > "
-				+ DISTURBED_SWAP_MB + " MB): " + disturbed + " of " + results.size() + " runs"
+		out.println( "! = disturbed (other processes and swapping made the run an estimated > " + (int) DISTURBED_PCT
+				+ "% slower): " + disturbed + " of " + results.size() + " runs"
 				+ ( disturbed > 0 ? ", re-measure with --rerun=disturbed" : ""));
 		out.flush();
 		System.out.println();
@@ -2240,6 +3326,46 @@ public class CompressBench2 {
 		String reportName = outName.replace( CSV, "-pareto.txt");
 		writeTo( reportName, w -> w.print( sw));
 		System.out.println( "results: " + outName + ", report: " + reportName);
+	}
+
+	/** schnellstes Ergebnis, das höchstens um tolerance größer ist als das kleinste, null wenn rs keins enthält */
+	private static Result fastestWithin( Collection<Result> rs, double tolerance) {
+		return fastestBelow( rs, rs.stream().filter( Result::ok).mapToLong( r -> r.size).min().orElse( 0) * ( 1 + tolerance));
+	}
+	private static Result fastestBelow( Collection<Result> rs, double limit) {
+		return rs.stream().filter( r -> r.ok() && r.size <= limit)
+				.min( Comparator.comparingLong( Result::time).thenComparingLong( r -> r.size)).orElse( null);
+	}
+
+	private static void writeFastest( PrintWriter out) {
+		out.println( "=== Fastest setting close to the smallest size");
+		out.println( String.format( "%-7s %6s %9s %9s %9s  %s", "", "within", "Size MB", "Wall s", "RSS MB", "command"));
+		for ( Family f : Family.values()) {
+			writeFastest( f.toString(), resultsOf( f), out);
+		}
+		writeFastest( "all", results, out);
+	}
+	private static void writeFastest( String name, List<Result> rs, PrintWriter out) {
+		for ( double w : FASTEST_WITHIN) {
+			Result r = fastestWithin( rs, w);
+			if ( r != null) {
+				out.println( String.format( Locale.US, "%-7s %5s%% %9.2f %9.2f %9s  %s", name, pct( w * 100), r.size / 1e6, r.comp.wallMS / 1e3,
+						r.comp.maxRssKB < 0 ? "?" : String.valueOf( r.comp.maxRssKB / 1024), shortCommand( r.config)));
+		}   }
+	}
+
+	/** Kommando zum Abtippen, ohne Pfade. LZMA2 ist der Default von 7z, seine Parameter gehen dort auch ohne -m0= */
+	private static String shortCommand( Config c) {
+		if ( c.family == Family.LZMA2) {
+			return "7zz a -mx" + c.level + " -mmt" + c.threads + ( c.level < 5 ? " -ms=1t" : "") + c.params.entrySet().stream()
+					.map( e -> " -m" + e.getKey() + "=" + c.family.dim( e.getKey()).format( e.getValue())).collect( Collectors.joining());
+		}
+		Inputs in = new Inputs( Collections.singletonList( new File( "INPUT")));
+		in.stream = new File( "INPUT.tar");
+		List<String> args = new ArrayList<>( c.family.compressArgs( c, new File( "ARCHIVE" + c.family.suffix), in));
+		args.set( 0, c.family.tool);
+		args.removeAll( Arrays.asList( "-bso0", "-bsp0", "-t7z", "-ms=1t", "-q", "-f"));
+		return String.join( " ", args);
 	}
 
 	private static void writeFront( List<Result> front, PrintWriter out) {
@@ -2276,8 +3402,7 @@ public class CompressBench2 {
 	 * @param installFolder Namensteil des Installverzeichnisses
 	 */
 	private static String findCommand(String binName, String installFolder) throws IOException {
-		String osName = System.getProperty("os.name");
-		if (osName.contains("Win")) {
+		if ( isWindows()) {
 			binName += ".exe";
 		}
 		// typischer Install-Pfad
@@ -2319,7 +3444,8 @@ public class CompressBench2 {
 			return files
 					.map( p -> p.toFile())
 					.filter( f -> f.getName().endsWith( ".log"))
-					.sorted()
+					// Path.compareTo ignoriert unter Windows Groß/Klein: andere Reihenfolge im tar, andere Größe
+					.sorted( Comparator.comparing( File::getName))
 					.collect( Collectors.toList());
 		} catch ( IOException e) {
 			e.printStackTrace();
