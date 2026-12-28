@@ -40,7 +40,7 @@ import java.util.zip.*;
  * Aufruf: {@code CompressBench2 [--methods=LZMA2,PPMD,BZIP2,XZ,ZSTD] [--phases=baseline,sweep,search]
  * [--budget=Minuten] [--repeat=N] [--tmp=DIR] [--objective=wall|cpu] [--threads=1,4,16] [--no-test] [--no-prune]
  * [--dry-run] [--no-compare]
- * [--estimate] [--within=1,5,10] [--rerun=disturbed,front,XZ,...] [--ignore-version=zstd,xz,7zz] [--tol=Zeit%[,Größe%]] [Dateien/Verzeichnisse...]},
+ * [--estimate] [--within=1,5,10] [--rerun=disturbed,cold,front,XZ,...] [--ignore-version=zstd,xz,7zz] [--tol=Zeit%[,Größe%]] [Dateien/Verzeichnisse...]},
  * nur Vergleich: {@code CompressBench2 --compare}, nur Bibliothek schreiben: {@code --export}, Schätzmodus an einer
  * bekannten Maschine ausprobieren, ohne zu messen: {@code --simulate=HOST [--within=1,5,10] [--methods=...]}. --dry-run zeigt, was nach Abzug der vorhandenen CSVs noch zu messen wäre.
  * <br>
@@ -54,7 +54,8 @@ import java.util.zip.*;
  * einem RAM-Dateisystem (/tmp ist oft tmpfs: das tar konkurriert dort mit den Kompressoren um RAM und wird ausgelagert).
  * Je Lauf werden Störgrößen mitgeschrieben (Major Faults, unfreiwillige Kontextwechsel, CPU-Zeit anderer Prozesse,
  * Swap-In); Läufe, die dadurch geschätzt mehr als 10% langsamer waren, werden markiert und lassen sich mit
- * --rerun=disturbed nachmessen.
+ * --rerun=disturbed nachmessen. Die Eingabe wird vor jedem Lauf in den Speicher gelesen; bei älteren CSVs ohne das kann ein
+ * kurzer Lauf nach einem speicherhungrigen die Platte mitgemessen haben: --rerun=cold misst diese nach.
  *
  * @author rhelbing
  *
@@ -93,6 +94,10 @@ public class CompressBench2 {
 	private static final double DISTURBED_PCT = 10;
 	/** so viel langsamer (%) je MB/s Swap-In; die Menge allein sagt nichts: 3 GB in einem langen Lauf kosten nichts Messbares */
 	private static final double SWAP_COST = 0.1;
+	/** Lesegeschwindigkeit der Platte (Byte/ms) für die Frage, ob das Lesen der Eingabe einen Lauf merklich verlängert hätte */
+	private static final long DISK_RATE = 2_000_000;
+	/** CSV-Kopf: die Eingabe wurde vor jedem Lauf gelesen, siehe warmCache() */
+	private static final String WARM_INPUT = "warmInput";
 	/** Kennzeichen der Kernel-Threads in /proc/PID/stat (include/linux/sched.h) */
 	private static final long PF_KTHREAD = 0x200000;
 
@@ -123,7 +128,7 @@ public class CompressBench2 {
 	/** Schätzmodus an einer bekannten Maschine ausprobieren, ohne zu messen */
 	private static String simulate;
 	private static String[] mainArgs = new String[ 0];
-	/** was aus früheren Läufen neu gemessen werden soll: disturbed, front, Familiennamen */
+	/** was aus früheren Läufen neu gemessen werden soll: disturbed, cold, front, Familiennamen */
 	private static Set<String> rerun = new HashSet<>();
 	/** Werkzeuge (7zz, xz, zstd), deren Versionsunterschied beim Wiederverwenden früherer Ergebnisse ignoriert wird */
 	private static final Set<String> ignoreVersion = new HashSet<>();
@@ -867,6 +872,8 @@ public class CompressBench2 {
 		String step;
 		/** eine ungestörte Nachmessung war deutlich langsamer: die Störung hat hier also nicht gebremst, siehe RunData.add() */
 		boolean confirmed;
+		/** kurzer Lauf, vor dem ein speicherhungriger die Eingabe verdrängt haben kann: hat evtl. die Platte mitgemessen */
+		boolean cold;
 
 		Result( Config config, String phase, long inputBytes) {
 			this.config = config;
@@ -883,6 +890,7 @@ public class CompressBench2 {
 			r.command = command;
 			r.step = step;
 			r.confirmed = confirmed;
+			r.cold = cold;
 			return r;
 		}
 		boolean ok() {
@@ -2631,6 +2639,14 @@ public class CompressBench2 {
 		String corpus() {
 			return get( "corpus");
 		}
+		/** ab diesem Speicherbedarf eines Laufs (MB) bleiben Einzeldateien und tar (je inputBytes) evtl. nicht im Speicher */
+		long evictingMB( long inputBytes) {
+			try {
+				return Long.parseLong( get( "ramMB")) * 8 / 10 - 2 * ( inputBytes >> 20);
+			} catch ( NumberFormatException e) {
+				return Long.MAX_VALUE;
+			}
+		}
 		int threads() {
 			try {
 				return Integer.parseInt( get( "threads"));
@@ -2642,15 +2658,28 @@ public class CompressBench2 {
 		 * Ein späteres Ergebnis derselben Konfiguration (Nachmessung) ersetzt das frühere, außer es ist fehlgeschlagen oder
 		 * schlechter. Störungen machen einen Lauf nur langsamer: von zwei gestörten zählt der schnellere, und ist der ungestörte
 		 * deutlich langsamer als der gestörte, wurde er unbemerkt gebremst (z.B. Eingabe nicht mehr im Speicher).
+		 * Ein Ergebnis, das die Platte mitgemessen haben kann (cold), ersetzt kein sicheres.
 		 */
 		void add( Result r) {
 			Result old = byKey.get( r.config.key);
 			if ( old != null && old.ok()) {
-				if ( !r.ok() || r.disturbed() && ( !old.disturbed() || old.comp.wallMS <= r.comp.wallMS)) {
+				if ( !r.ok()) {
 					return;
 				}
-				if ( !r.disturbed() && old.slowdown() > DISTURBED_PCT && old.comp.wallMS < 0.9 * r.comp.wallMS) {
-					old.confirmed = true;
+				boolean faster = r.comp.wallMS < old.comp.wallMS;
+				if ( r.disturbed()) {
+					if ( !faster || !old.disturbed() && !old.cold) {
+						return;
+					}
+				} else if ( old.slowdown() > DISTURBED_PCT) {
+					if ( old.comp.wallMS < 0.9 * r.comp.wallMS) {
+						if ( !r.cold) {
+							old.confirmed = true;
+							old.cold = false;
+						}
+						return;
+					}
+				} else if ( r.cold && ( !faster || !old.cold)) {
 					return;
 			}   }
 			byKey.put( r.config.key, r);
@@ -2680,6 +2709,7 @@ public class CompressBench2 {
 		m.info.put( "xz", toolVersion( Family.XZ.command(), "--version"));
 		m.info.put( "zstd", toolVersion( Family.ZSTD.command(), "--version"));
 		m.info.put( "corpus", corpusSignature( in.files));
+		m.info.put( WARM_INPUT, "before each run");
 		m.info.put( "args", String.join( " ", mainArgs));
 		return m;
 	}
@@ -2981,6 +3011,7 @@ public class CompressBench2 {
 		}
 		RunData data = new RunData();
 		data.files.add( name);
+		long[] biggest = new long[ 2];	// größter Speicherbedarf (MB), seit Einzeldateien [0] bzw. tar [1] zuletzt gelesen wurden
 		for ( String line : lines.subList( 1, lines.size())) {
 			if ( line.startsWith( "#")) {
 				String[] kv = line.substring( 1).split( CSV_SEP, 2);
@@ -2990,6 +3021,12 @@ public class CompressBench2 {
 			} else if ( !line.startsWith( "Family" + CSV_SEP) && !line.trim().isEmpty()) {
 				Result r = parseResult( line);
 				if ( r != null) {
+					int input = r.config.family == Family.XZ || r.config.family == Family.ZSTD ? 1 : 0;
+					r.cold = r.ok() && !data.info.containsKey( WARM_INPUT) && biggest[ input] > data.evictingMB( r.inputBytes)
+							&& r.comp.wallMS < 10 * r.inputBytes / DISK_RATE;
+					long rssMB = r.comp.maxRssKB / 1024;
+					biggest[ input] = rssMB;
+					biggest[ 1 - input] = Math.max( biggest[ 1 - input], rssMB);
 					data.add( r);
 			}   }
 		}
@@ -3081,11 +3118,15 @@ public class CompressBench2 {
 						Collectors.toList(), CompressBench2::paretoFront)).forEach( r -> front.add( r.config.key));
 		}   }
 		// dieselbe wirksame Einstellung unter einem anderen -mx ungestört gemessen oder schon vorgemerkt: nicht nochmal messen
+		Predicate<Result> unsure = r -> rerun.contains( "disturbed") && r.disturbed() || rerun.contains( "cold") && r.cold;
 		Set<String> covered = new HashSet<>();
-		if ( rerun.contains( "disturbed")) {
-			best.results.stream().filter( r -> r.ok() && !r.disturbed())
-					.forEach( r -> covered.add( r.config.setting()));
-		}
+		best.results.stream().filter( r -> r.ok() && !r.disturbed() && !unsure.test( r)).forEach( r -> covered.add( r.config.setting()));
+		if ( !rerun.contains( "cold")) {
+			Set<String> warm = best.results.stream().filter( r -> r.ok() && !r.cold).map( r -> r.config.setting()).collect( Collectors.toSet());
+			long cold = best.results.stream().filter( r -> r.cold).map( r -> r.config.setting()).filter( k -> !warm.contains( k)).distinct().count();
+			if ( cold > 0) {
+				System.out.println( cold + " short earlier results may include reading the input from disk, repeat them with --rerun=cold");
+		}   }
 		for ( RunData d : sameMachine) {
 			int count = 0;
 			for ( Result r : d.results) {
@@ -3093,9 +3134,7 @@ public class CompressBench2 {
 					continue;
 				}
 				boolean again = rerun.contains( r.config.family.name())
-						|| r.ok() && ( rerun.contains( "disturbed") && r.disturbed()
-								&& covered.add( r.config.setting())
-								|| front.contains( r.config.key));
+						|| r.ok() && ( unsure.test( r) && covered.add( r.config.setting()) || front.contains( r.config.key));
 				if ( again) {
 					rerunConfigs.add( r.config);
 					if ( r.step != null) {
