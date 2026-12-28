@@ -5,6 +5,9 @@ package misc;
 
 import java.io.*;
 import java.lang.management.ManagementFactory;
+import java.nio.Buffer;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
 import java.text.*;
@@ -90,6 +93,8 @@ public class CompressBench2 {
 	private static final double DISTURBED_PCT = 10;
 	/** so viel langsamer (%) je MB/s Swap-In; die Menge allein sagt nichts: 3 GB in einem langen Lauf kosten nichts Messbares */
 	private static final double SWAP_COST = 0.1;
+	/** Kennzeichen der Kernel-Threads in /proc/PID/stat (include/linux/sched.h) */
+	private static final long PF_KTHREAD = 0x200000;
 
 	private static final int	maxThreads = Runtime.getRuntime().availableProcessors();
 
@@ -841,7 +846,7 @@ public class CompressBench2 {
 		long majFaults = -1;
 		/** unfreiwillige Kontextwechsel: von anderen Prozessen verdrängt */
 		long invCtxSw = -1;
-		/** CPU-Zeit aller anderen Prozesse während des Laufs */
+		/** CPU-Zeit aller anderen Prozesse während des Laufs, ohne Kernel-Threads (in CSVs vor dem 28.12.2026 mit) */
 		long otherCpuMS = -1;
 		/** otherCpuMS als Anteil der ganzen Maschine (alle Threads × Wandzeit) */
 		double otherPct = -1;
@@ -860,6 +865,8 @@ public class CompressBench2 {
 		String command = "";
 		/** Schrittart der Suche, die zu dieser Messung geführt hat (z.B. "fb+"), sonst null */
 		String step;
+		/** eine ungestörte Nachmessung war deutlich langsamer: die Störung hat hier also nicht gebremst, siehe RunData.add() */
+		boolean confirmed;
 
 		Result( Config config, String phase, long inputBytes) {
 			this.config = config;
@@ -875,6 +882,7 @@ public class CompressBench2 {
 			r.status = status;
 			r.command = command;
 			r.step = step;
+			r.confirmed = confirmed;
 			return r;
 		}
 		boolean ok() {
@@ -903,7 +911,7 @@ public class CompressBench2 {
 			return Math.max( 0, comp.otherPct) + SWAP_COST * swapRate;
 		}
 		boolean disturbed() {
-			return slowdown() > DISTURBED_PCT;
+			return !confirmed && slowdown() > DISTURBED_PCT;
 		}
 		/** Varianz der logarithmierten Zeit im Schätzmodus: wer beim Messen Swap brauchte, sagt weniger über Maschinen mit mehr RAM */
 		double timeVariance() {
@@ -929,6 +937,7 @@ public class CompressBench2 {
 		pb.redirectError( ProcessBuilder.Redirect.INHERIT);
 		pb.redirectOutput( stdoutTo != null ? ProcessBuilder.Redirect.to( stdoutTo) : ProcessBuilder.Redirect.INHERIT);
 		Measure m = new Measure();
+		Map<String, Long> kernelBefore = kernelThreadMS();	// außerhalb des Messzeitraums, kostet selbst etwas CPU
 		long busyBefore = systemBusyMS();
 		double loadBefore = busyBefore < 0 ? systemLoad() : 0;	// startet den Messzeitraum
 		long swapBefore = swapInPages();
@@ -945,6 +954,9 @@ public class CompressBench2 {
 			}
 		}
 		long swapAfter = swapInPages();
+		// Archiv schreiben (btrfs komprimiert und prüft in kworkern), Speicher auslagern: Arbeit für diesen Lauf, keine Störung
+		long kernelMS = kernelThreadMS().entrySet().stream()
+				.mapToLong( e -> Math.max( 0, e.getValue() - kernelBefore.getOrDefault( e.getKey(), 0L))).sum();
 		if ( swapBefore >= 0 && swapAfter >= 0) {
 			m.swapInMB = ( swapAfter - swapBefore) * 4096 >> 20;
 		}
@@ -980,7 +992,7 @@ public class CompressBench2 {
 			btFile.delete();
 		}
 		if ( busyBefore >= 0 && busyAfter >= 0 && m.userMS >= 0 && m.wallMS > 0) {
-			m.otherCpuMS = Math.max( 0, busyAfter - busyBefore - m.userMS - m.sysMS);
+			m.otherCpuMS = Math.max( 0, busyAfter - busyBefore - m.userMS - m.sysMS - kernelMS);
 			m.otherPct = 100.0 * m.otherCpuMS / ( m.wallMS * (double) maxThreads);
 		}
 		return m;
@@ -999,6 +1011,27 @@ public class CompressBench2 {
 		} catch ( Exception e) {
 			return -1;
 		}
+	}
+
+	/** bisherige CPU-Zeit der Kernel-Threads in ms je PID und Startzeit (Linux /proc/PID/stat), leer wenn nicht verfügbar */
+	private static Map<String, Long> kernelThreadMS() {
+		Map<String, Long> times = new HashMap<>();
+		String[] pids = new File( "/proc").list( ( dir, name) -> Character.isDigit( name.charAt( 0)));
+		if ( pids == null) {
+			return times;
+		}
+		for ( String pid : pids) {
+			try {
+				String stat = new String( Files.readAllBytes( Paths.get( "/proc", pid, "stat")), StandardCharsets.ISO_8859_1);
+				// pid (name) state ppid pgrp session tty tpgid flags ... utime stime ... starttime; name darf Leerzeichen und Klammern enthalten
+				String[] p = stat.substring( stat.lastIndexOf( ')') + 2).split( " ");
+				if ( ( Long.parseLong( p[ 6]) & PF_KTHREAD) != 0) {
+					times.put( pid + " " + p[ 19], ( Long.parseLong( p[ 11]) + Long.parseLong( p[ 12])) * 10);
+				}
+			} catch ( IOException | RuntimeException e) {
+				// inzwischen beendet
+		}   }
+		return times;
 	}
 
 	/** Auslastung der ganzen Maschine (0..1) seit dem vorigen Aufruf, -1 wenn nicht verfügbar: Ersatz für /proc/stat unter Windows */
@@ -1039,6 +1072,7 @@ public class CompressBench2 {
 		try {
 			for ( int rep = 0;  rep < repeat;  rep++) {
 				archive.delete();	// 7z würde sonst aktualisieren
+				warmCache( in.stream != null && args.contains( in.stream.getPath()) ? Collections.singletonList( in.stream) : in.files);
 				Measure m = runMeasured( args, c.family.archiveOnStdout() ? archive : null);
 				if ( !c.family.okExit( m.exit)) {
 					r.comp = m;
@@ -1189,7 +1223,6 @@ public class CompressBench2 {
 		}
 		if ( !dryRun) {
 			prepareStream( in);
-			warmCache( in);
 			outName = buildOutName();
 			writeTo( outName, out -> {
 				out.println( RunData.MAGIC);
@@ -2552,17 +2585,19 @@ public class CompressBench2 {
 		System.out.println( "tar for xz/zstd: " + tar + " (" + tar.length() / ( 1 << 20) + " MB)");
 	}
 
-	/** Eingaben einmal lesen, damit der erste Lauf nicht von der Platte bremst */
-	private static void warmCache( Inputs in) throws IOException {
-		byte[] buf = new byte[ 1 << 20];
-		List<File> all = new ArrayList<>( in.files);
-		if ( in.stream != null) {
-			all.add( in.stream);
+	/**
+	 * Eingaben vor jedem Lauf lesen: ein Lauf mit großem Wörterbuch verdrängt sie aus dem Speicher, und der nächste misst sonst
+	 * die Platte mit (zstd -5: 4,5 s statt 1,3 s). Liegen sie noch im Speicher, dauert es nur 0,2-0,3 s für 7 GB.
+	 */
+	private static void warmCache( List<File> input) throws IOException {
+		if ( availableRam() < input.stream().mapToLong( File::length).sum()) {
+			return;	// passt ohnehin nicht hinein
 		}
-		for ( File f : all) {
-			try ( InputStream is = new FileInputStream( f)) {
-				while ( is.read( buf) > 0) {
-					// nur lesen
+		ByteBuffer buf = ByteBuffer.allocateDirect( 4 << 20);
+		for ( File f : input) {
+			try ( FileChannel ch = FileChannel.open( f.toPath(), StandardOpenOption.READ)) {
+				while ( ch.read( buf) > 0) {
+					( (Buffer) buf).clear();	// ohne Cast mit neuerem JDK gebaut unter Java 8 nicht lauffähig
 		}   }   }
 	}
 
@@ -2603,12 +2638,21 @@ public class CompressBench2 {
 				return Integer.MAX_VALUE;
 			}
 		}
-		/** ein späteres Ergebnis derselben Konfiguration (Nachmessung) ersetzt das frühere, außer es ist stärker gestört oder fehlgeschlagen */
+		/**
+		 * Ein späteres Ergebnis derselben Konfiguration (Nachmessung) ersetzt das frühere, außer es ist fehlgeschlagen oder
+		 * schlechter. Störungen machen einen Lauf nur langsamer: von zwei gestörten zählt der schnellere, und ist der ungestörte
+		 * deutlich langsamer als der gestörte, wurde er unbemerkt gebremst (z.B. Eingabe nicht mehr im Speicher).
+		 */
 		void add( Result r) {
 			Result old = byKey.get( r.config.key);
-			if ( old != null && old.ok() && ( !r.ok() || r.disturbed() && r.slowdown() > old.slowdown())) {
-				return;
-			}
+			if ( old != null && old.ok()) {
+				if ( !r.ok() || r.disturbed() && ( !old.disturbed() || old.comp.wallMS <= r.comp.wallMS)) {
+					return;
+				}
+				if ( !r.disturbed() && old.slowdown() > DISTURBED_PCT && old.comp.wallMS < 0.9 * r.comp.wallMS) {
+					old.confirmed = true;
+					return;
+			}   }
 			byKey.put( r.config.key, r);
 			if ( old != null) {
 				results.set( results.indexOf( old), r);
